@@ -1,0 +1,201 @@
+package org.com.platform.chaska.audittrail;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
+import org.com.platform.chaska.audittrail.domain.model.services.IntegrityVerificationService;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditIntegrityReport;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.EventType;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
+import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
+import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
+import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
+import org.com.platform.chaska.iam.domain.model.valueobjects.RoleType;
+import org.com.platform.chaska.iam.infrastructure.authorization.jwt.JwtTokenProvider;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+@DirtiesContext(classMode = DirtiesContext.ClassMode.BEFORE_EACH_TEST_METHOD)
+@DisplayName("AuditTrail Bounded Context - End-to-End Cryptographic Hash Chain, Queue & Integrity Verification Integration Tests")
+class AuditTrailChainIntegrityIntegrationTest {
+
+    private static final String GENESIS_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private AuditTrailContextFacade auditTrailContextFacade;
+
+    @Autowired
+    private ImmutableAuditLogRepository immutableAuditLogRepository;
+
+    @Autowired
+    private AuditQueueProducer auditQueueProducer;
+
+    @Autowired
+    private IntegrityVerificationService integrityVerificationService;
+
+    @Autowired
+    private JwtTokenProvider jwtTokenProvider;
+
+    @Value("${security.audit.hmac-secret}")
+    private String auditHmacSecret;
+
+    private String auditorJwt;
+
+    @BeforeEach
+    void setUp() {
+        auditorJwt = jwtTokenProvider.generateToken(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "auditor.compliance",
+                "99887766",
+                1,
+                "Compliance Officer",
+                Set.of(RoleType.AUDITOR),
+                null,
+                null
+        );
+    }
+
+    @Test
+    @DisplayName("Should persist sequential security events in database with unbroken SHA-256 HMAC rowSignature chain")
+    void shouldPersistAndVerifyUnbrokenCryptographicAuditChain() {
+        // Given
+        UUID actorId = UUID.randomUUID();
+        auditQueueProducer.flush();
+        String expectedPrevForFirst = immutableAuditLogRepository.findLatestLog()
+                .map(ImmutableAuditLog::getRowSignature)
+                .orElse(GENESIS_HASH);
+
+        // When: Record 3 sequential security & compliance events via ACL Facade
+        Long logId1 = auditTrailContextFacade.recordSecurityEvent(
+                actorId,
+                "192.168.10.11",
+                EventType.LOGIN_FAILED_PIN,
+                "Phase 1 Failed: Invalid institutional password",
+                ResourceType.USER,
+                actorId.toString()
+        );
+
+        Long logId2 = auditTrailContextFacade.recordSecurityEvent(
+                actorId,
+                "192.168.10.11",
+                EventType.ACCESS_POLICY_CHANGED,
+                "Provisioned new RESTRICTED AccessPolicy for SIGNER",
+                ResourceType.ACCESS_POLICY,
+                "policy-777"
+        );
+
+        Long logId3 = auditTrailContextFacade.recordSecurityEvent(
+                actorId,
+                "192.168.10.11",
+                EventType.ARCO_REQUEST_APPROVED,
+                "Approved ARCO Rectification Request under Law N. 29733",
+                ResourceType.DATA_CONSENT,
+                "arco-888"
+        );
+
+        // Then: Retrieve persisted logs and verify the entire cryptographic chain from Genesis
+        assertThat(logId1).isNotNull();
+        assertThat(logId2).isGreaterThan(logId1);
+        assertThat(logId3).isGreaterThan(logId2);
+
+        ImmutableAuditLog rowOne = immutableAuditLogRepository.findById(1L).orElseThrow();
+        assertThat(rowOne.getPreviousRowSignature()).isEqualTo(GENESIS_HASH);
+
+        ImmutableAuditLog first = immutableAuditLogRepository.findById(logId1).orElseThrow();
+        ImmutableAuditLog second = immutableAuditLogRepository.findById(logId2).orElseThrow();
+        ImmutableAuditLog third = immutableAuditLogRepository.findById(logId3).orElseThrow();
+
+        assertThat(first.getPreviousRowSignature()).isEqualTo(expectedPrevForFirst);
+        assertThat(second.getPreviousRowSignature()).isEqualTo(first.getRowSignature());
+        assertThat(third.getPreviousRowSignature()).isEqualTo(second.getRowSignature());
+
+        assertThat(first.getEventUuid()).isNotNull();
+        assertThat(first.getOutcome()).isEqualTo("FAILURE");
+        assertThat(second.getOutcome()).isEqualTo("SUCCESS");
+
+        assertThat(first.verifyLogIntegrity(auditHmacSecret)).isTrue();
+        assertThat(second.verifyLogIntegrity(auditHmacSecret)).isTrue();
+        assertThat(third.verifyLogIntegrity(auditHmacSecret)).isTrue();
+
+        AuditIntegrityReport chainReport = integrityVerificationService.verifyCompleteAuditTrail();
+        assertThat(chainReport.isTampered()).isFalse();
+        assertThat(chainReport.compromisedLogIds()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Should process asynchronous audit events through non-blocking queue and verify forensic integrity batch")
+    void shouldProcessAsynchronousAuditQueueAndVerifyForensicIntegrity() throws Exception {
+        // Given: Enqueue 2 events asynchronously
+        UUID actorId = UUID.randomUUID();
+        auditTrailContextFacade.enqueueSecurityEvent(
+                actorId,
+                "192.168.1.100",
+                "DOC_VIEWED",
+                "Collaborator viewed confidential document",
+                ResourceType.DOCUMENT,
+                "doc-001",
+                null
+        );
+        auditTrailContextFacade.enqueueSecurityEvent(
+                actorId,
+                "192.168.1.100",
+                "DOC_DOWNLOADED",
+                "Collaborator downloaded document version 1",
+                ResourceType.DOCUMENT,
+                "doc-001",
+                "hash-abc-123"
+        );
+
+        // Flush in-flight queue items
+        auditQueueProducer.flush();
+
+        // When: Execute automated forensic batch check
+        AuditIntegrityReport report = integrityVerificationService.verifyCompleteAuditTrail();
+
+        // Then
+        assertThat(report.totalRecordsChecked()).isGreaterThanOrEqualTo(2);
+        assertThat(report.isTampered()).isFalse();
+        assertThat(report.compromisedLogIds()).isEmpty();
+
+        // Exercise REST endpoints with AUDITOR role
+        mockMvc.perform(get("/api/v1/audit-logs")
+                        .header("Authorization", "Bearer " + auditorJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isArray());
+
+        mockMvc.perform(get("/api/v1/audit-logs/event-types")
+                        .header("Authorization", "Bearer " + auditorJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isArray());
+
+        mockMvc.perform(post("/api/v1/audit-logs/verifications")
+                        .header("Authorization", "Bearer " + auditorJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isTampered").value(false))
+                .andExpect(jsonPath("$.totalRecordsChecked").isNumber());
+    }
+}

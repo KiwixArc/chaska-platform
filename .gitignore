@@ -1,0 +1,58 @@
+HELP.md
+target/
+.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+### Antigravity & Local Context (No pasar a Git) ###
+GEMINI.md
+AGENTS.md
+CLAUDE.md
+.context/
+.agents/
+.gemini/
+.cursor/
+
+### Local Secrets, Env, Certificates & OS Junk ###
+.env
+.env.*
+!.env.example
+application-local.properties
+application-secret*.properties
+*.log
+*.p12
+*.jks
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+CON
+
