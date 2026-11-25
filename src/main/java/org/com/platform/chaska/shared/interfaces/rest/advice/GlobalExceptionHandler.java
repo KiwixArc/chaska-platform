@@ -51,15 +51,28 @@ public class GlobalExceptionHandler {
 
     private final AuditTrailContextFacade auditTrailContextFacade;
 
+    /**
+     * Default no-arg constructor used in isolated unit tests without audit trail wiring.
+     */
     public GlobalExceptionHandler() {
         this(null);
     }
 
+    /**
+     * Primary Spring-injected constructor wiring {@link AuditTrailContextFacade} to record
+     * ABAC denials and Step-Up PIN challenge triggers in the immutable audit log.
+     *
+     * @param auditTrailContextFacade optional audit trail ACL facade
+     */
     @Autowired
     public GlobalExceptionHandler(AuditTrailContextFacade auditTrailContextFacade) {
         this.auditTrailContextFacade = auditTrailContextFacade;
     }
 
+    /**
+     * Translates {@link ApplicationException} subclasses into HTTP status codes (400/401/403/404/409/503),
+     * logs {@code systemMessage} internally, audits ABAC denials, and returns a safe Spanish {@link ErrorResponseResource}.
+     */
     @ExceptionHandler(ApplicationException.class)
     public ResponseEntity<ErrorResponseResource> handleApplicationException(ApplicationException ex) {
         HttpStatus status = resolveApplicationHttpStatus(ex);
@@ -81,6 +94,10 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Translates pure {@link DomainException} subclasses into HTTP status codes (401/403/409/428/422),
+     * audits Zero Trust ABAC and Step-Up PIN rejections, and suppresses internal {@code systemMessage} from the HTTP payload.
+     */
     @ExceptionHandler(DomainException.class)
     public ResponseEntity<ErrorResponseResource> handleDomainException(DomainException ex) {
         HttpStatus status = resolveDomainHttpStatus(ex);
@@ -105,6 +122,10 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(status).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Aggregates Jakarta Bean Validation field errors into HTTP {@code 400 Bad Request} with a
+     * {@code validationErrors} map in {@link ErrorResponseResource#details()}.
+     */
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ErrorResponseResource> handleMethodArgumentNotValid(MethodArgumentNotValidException ex) {
         Map<String, Object> fieldErrors = new LinkedHashMap<>();
@@ -124,6 +145,10 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Handles Spring Security method-level {@code @PreAuthorize} denials into HTTP {@code 403 Forbidden}
+     * and emits an {@code ACCESS_DENIED_ABAC} forensic event.
+     */
     @ExceptionHandler({AccessDeniedException.class, AuthorizationDeniedException.class})
     public ResponseEntity<ErrorResponseResource> handleSpringSecurityAccessDenied(Exception ex) {
         log.warn("[SpringSecurityAccessDenied -> HTTP 403] systemMessage=\"{}\"", ex.getMessage());
@@ -158,6 +183,9 @@ public class GlobalExceptionHandler {
         }
     }
 
+    /**
+     * Handles invalid request parameter arguments as HTTP {@code 400 Bad Request}.
+     */
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<ErrorResponseResource> handleIllegalArgument(IllegalArgumentException ex) {
         log.warn("[IllegalArgumentException -> HTTP 400] systemMessage=\"{}\"", ex.getMessage());
@@ -170,6 +198,9 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Handles missing mandatory multipart upload parts (e.g. {@code file}) as HTTP {@code 400 Bad Request}.
+     */
     @ExceptionHandler(MissingServletRequestPartException.class)
     public ResponseEntity<ErrorResponseResource> handleMissingMultipartPart(MissingServletRequestPartException ex) {
         log.warn("[MissingServletRequestPartException -> HTTP 400] part=\"{}\"", ex.getRequestPartName());
@@ -182,6 +213,9 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Handles unsupported HTTP verbs on existing endpoints as HTTP {@code 405 Method Not Allowed}.
+     */
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
     public ResponseEntity<ErrorResponseResource> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
         log.warn("[HttpRequestMethodNotSupportedException -> HTTP 405] method={}", ex.getMethod());
@@ -194,6 +228,9 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Handles multipart upload limit violations (25 MB) as HTTP {@code 413 Content Too Large}.
+     */
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     public ResponseEntity<ErrorResponseResource> handleMaxUploadSizeExceeded(MaxUploadSizeExceededException ex) {
         log.warn("[MaxUploadSizeExceededException -> HTTP 413] systemMessage=\"{}\"", ex.getMessage());
@@ -206,6 +243,10 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONTENT_TOO_LARGE).contentType(MediaType.APPLICATION_JSON).body(body);
     }
 
+    /**
+     * Fallback catch-all handler returning HTTP {@code 500 Internal Server Error} without exposing
+     * stack traces or internal exception details to API consumers.
+     */
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponseResource> handleUnexpectedException(Exception ex) {
         log.error(

@@ -29,18 +29,45 @@ public class ZeroTrustPolicyEvaluator {
 
     private final AccountRepository accountRepository;
 
+    /**
+     * Constructs the ABAC evaluator with account repository access to inspect active roles,
+     * assigned departments, and {@link AccessPolicy} rules.
+     *
+     * @param accountRepository repository for loading the caller's {@link Account} and policies
+     */
     public ZeroTrustPolicyEvaluator(AccountRepository accountRepository) {
         this.accountRepository = accountRepository;
     }
 
+    /**
+     * Evaluates ABAC access against a target {@link ConfidentialityLevel} without department restriction.
+     *
+     * @param sensitivityLevelName target {@link ConfidentialityLevel} name
+     * @return {@code true} if authorized, {@code false} otherwise
+     */
     public boolean canAccessSensitivity(String sensitivityLevelName) {
         return canAccess(sensitivityLevelName, null);
     }
 
+    /**
+     * Evaluates ABAC access for a target organizational department at {@code INTERNAL} sensitivity.
+     *
+     * @param targetDepartmentId target department identifier
+     * @return {@code true} if authorized, {@code false} otherwise
+     */
     public boolean canAccessDepartment(Integer targetDepartmentId) {
         return canAccess(ConfidentialityLevel.INTERNAL.name(), targetDepartmentId);
     }
 
+    /**
+     * Evaluates dynamic ABAC authorization combining caller {@link SecurityContext}, NIST
+     * Segregation of Duties clearance ({@code security:manage}), departmental membership, and
+     * role-attached {@link AccessPolicy} constraints (sensitivity, IP range, schedule, and Step-Up PIN).
+     *
+     * @param sensitivityLevelName target {@link ConfidentialityLevel} name (defaults to {@code RESTRICTED} if invalid)
+     * @param targetDepartmentId   optional target department identifier
+     * @return {@code true} if at least one policy grants access or caller holds full security clearance
+     */
     public boolean canAccess(String sensitivityLevelName, Integer targetDepartmentId) {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (authentication == null || !authentication.isAuthenticated()) {

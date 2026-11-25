@@ -37,6 +37,11 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * REST controller managing IAM {@link Account} identities, atomic provisioning of linked
+ * {@link User} directory profiles via the Users ACL, business profile/status governance,
+ * and 12-hour collaborator onboarding invitations.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/accounts", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(name = "Accounts", description = "Zero Trust identity account management bound to DNIe 3.0 certificates and institutional User profiles")
@@ -46,6 +51,13 @@ public class AccountsController {
     private final AccountQueryService accountQueryService;
     private final UsersExternalService usersExternalService;
 
+    /**
+     * Constructs the accounts controller with IAM command/query services and Users ACL adapter.
+     *
+     * @param accountCommandService service executing account and onboarding mutations
+     * @param accountQueryService   service querying accounts and onboarding invitations
+     * @param usersExternalService  ACL facade retrieving linked {@link User} and {@link Department} data
+     */
     public AccountsController(
             AccountCommandService accountCommandService,
             AccountQueryService accountQueryService,
@@ -56,6 +68,13 @@ public class AccountsController {
         this.usersExternalService = usersExternalService;
     }
 
+    /**
+     * Atomically provisions a new IAM {@link Account} and its linked institutional {@link User}
+     * profile in the directory context.
+     *
+     * @param resource validated account and collaborator profile creation payload
+     * @return {@code 201 Created} with the provisioned {@link AccountResource}
+     */
     @PreAuthorize("hasAuthority('accounts:create')")
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -80,6 +99,12 @@ public class AccountsController {
                 .orElseGet(() -> ResponseEntity.badRequest().build());
     }
 
+    /**
+     * Retrieves an IAM {@link Account} and its linked {@link User} identifier by {@code accountId}.
+     *
+     * @param accountId UUID of the target {@link Account}
+     * @return {@code 200 OK} with {@link AccountResource}, or {@code 404 Not Found}
+     */
     @PreAuthorize("hasAuthority('accounts:read')")
     @GetMapping("/{accountId}")
     @Operation(
@@ -103,6 +128,12 @@ public class AccountsController {
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
+    /**
+     * Retrieves an IAM {@link Account} and its linked {@link User} profile by 8-digit Peruvian DNI.
+     *
+     * @param documentNumber 8-digit Peruvian DNI number
+     * @return {@code 200 OK} with {@link AccountResource}, or {@code 404 Not Found}
+     */
     @PreAuthorize("hasAuthority('accounts:read')")
     @GetMapping("/by-document-number/{documentNumber}")
     @Operation(
@@ -126,6 +157,13 @@ public class AccountsController {
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
+    /**
+     * Reassigns the institutional {@code BusinessProfile} of an existing IAM {@link Account}.
+     *
+     * @param accountId UUID of the target {@link Account}
+     * @param resource  payload specifying the new {@code businessProfileId}
+     * @return {@code 200 OK} with the updated {@link AccountResource}, or {@code 404 Not Found}
+     */
     @PreAuthorize("hasAnyAuthority('accounts:create', 'security:manage')")
     @PatchMapping(value = "/{accountId}/business-profile", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -155,6 +193,13 @@ public class AccountsController {
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
+    /**
+     * Activates or deactivates an institutional IAM {@link Account}.
+     *
+     * @param accountId UUID of the target {@link Account}
+     * @param resource  payload specifying the desired {@code isActive} flag
+     * @return {@code 200 OK} with the updated {@link AccountResource}, or {@code 404 Not Found}
+     */
     @PreAuthorize("hasAnyAuthority('accounts:create', 'security:manage')")
     @PatchMapping(value = "/{accountId}/status", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -184,6 +229,13 @@ public class AccountsController {
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
+    /**
+     * Issues a single-use 12-hour onboarding invitation token pre-populated with HR-verified
+     * collaborator details so the employee can self-provision credentials.
+     *
+     * @param resource pre-verified collaborator metadata and assigned profile/department
+     * @return {@code 201 Created} with {@link AccountOnboardingInvitationResource}
+     */
     @PreAuthorize("hasAuthority('accounts:create')")
     @PostMapping(value = "/onboarding-invitations", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -206,6 +258,12 @@ public class AccountsController {
         return ResponseEntity.status(HttpStatus.CREATED).body(toInvitationResource(created));
     }
 
+    /**
+     * Lists all collaborator onboarding invitations along with their lifecycle status
+     * ({@code PENDING}, {@code CONSUMED}, {@code EXPIRED}, or {@code REVOKED}).
+     *
+     * @return {@code 200 OK} with {@link AccountOnboardingInvitationResource} items
+     */
     @PreAuthorize("hasAnyAuthority('accounts:create', 'accounts:read', 'users:read')")
     @GetMapping("/onboarding-invitations")
     @Operation(
@@ -224,6 +282,13 @@ public class AccountsController {
         return ResponseEntity.ok(resources);
     }
 
+    /**
+     * Publicly inspects pre-verified collaborator data and expiration status for a 12-hour
+     * onboarding token before the invited employee sets their credentials.
+     *
+     * @param token unique onboarding invitation token
+     * @return {@code 200 OK} with {@link AccountOnboardingInvitationResource}
+     */
     @PreAuthorize("permitAll()")
     @GetMapping("/onboarding-invitations/{token}")
     @Operation(
@@ -249,6 +314,15 @@ public class AccountsController {
                 ));
     }
 
+    /**
+     * Publicly completes collaborator onboarding within the 12-hour window by setting a personal
+     * username and password, atomically creating the {@link Account} and {@link User} records, and
+     * marking the invitation token as consumed.
+     *
+     * @param token    unique onboarding invitation token
+     * @param resource username and password chosen by the invited collaborator
+     * @return {@code 201 Created} with the provisioned {@link AccountResource}
+     */
     @PreAuthorize("permitAll()")
     @PostMapping(value = "/onboarding-invitations/{token}/complete", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(

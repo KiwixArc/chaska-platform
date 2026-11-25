@@ -55,11 +55,21 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
     private final MinioClient minioClient;
     private final MinioStorageProperties properties;
 
+    /**
+     * Constructs the MinIO S3 storage adapter with a configured {@link MinioClient} and storage properties.
+     *
+     * @param minioClient MinIO SDK client
+     * @param properties  externalized bucket, endpoint, and default WORM retention properties
+     */
     public MinioS3DocumentStorageAdapter(MinioClient minioClient, MinioStorageProperties properties) {
         this.minioClient = minioClient;
         this.properties = properties;
     }
 
+    /**
+     * Verifies bucket existence, Object Lock enablement, and S3 versioning once the Spring
+     * context is ready; logs a non-fatal warning if MinIO is temporarily unreachable at boot.
+     */
     @EventListener(ApplicationReadyEvent.class)
     public void verifyOrBootstrapBucketOnStartup() {
         try {
@@ -75,6 +85,14 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
         }
     }
 
+    /**
+     * Persists a PDF binary as a new immutable versioned object in MinIO S3 with WORM Object Lock
+     * retention ({@code GOVERNANCE} or {@code COMPLIANCE}), optional Legal Hold, and ISO 23081
+     * custom user metadata ({@code sha256-digest}, {@code document-code}, {@code expedient-code}).
+     *
+     * @param command immutable object storage command containing binary bytes and retention metadata
+     * @return {@link StoredObjectReceipt} with bucket, key, S3 {@code versionId}, ETag, and lock timestamps
+     */
     @Override
     public StoredObjectReceipt storeImmutableObject(StoreObjectCommand command) {
         try {
@@ -148,6 +166,15 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
         }
     }
 
+    /**
+     * Retrieves the raw byte stream of a specific versioned object from MinIO S3 storage,
+     * translating missing keys/versions into {@link ResourceNotFoundException} (HTTP 404).
+     *
+     * @param bucketName target S3 bucket (falls back to configured default if blank)
+     * @param objectKey  immutable S3 object key
+     * @param versionId  optional S3 {@code versionId} pinning the exact physical version
+     * @return raw object bytes
+     */
     @Override
     public byte[] retrieveObjectContent(String bucketName, String objectKey, String versionId) {
         String resolvedBucket = resolveBucket(bucketName);
@@ -181,6 +208,16 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
         }
     }
 
+    /**
+     * Upgrades or enforces an S3 Object Lock retention policy (typically {@code COMPLIANCE}) on a
+     * persisted object version until {@code retainUntilDate}.
+     *
+     * @param bucketName      target S3 bucket
+     * @param objectKey       immutable S3 object key
+     * @param versionId       optional S3 {@code versionId}
+     * @param mode            target {@link WormRetentionMode} (defaults to {@code COMPLIANCE})
+     * @param retainUntilDate archival retention expiration timestamp
+     */
     @Override
     public void applyComplianceSeal(
             String bucketName,
@@ -218,6 +255,15 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
         }
     }
 
+    /**
+     * Enables or disables an indefinite S3 Object Lock Legal Hold on a specific versioned object,
+     * preventing deletion or modification regardless of retention expiry.
+     *
+     * @param bucketName target S3 bucket
+     * @param objectKey  immutable S3 object key
+     * @param versionId  optional S3 {@code versionId}
+     * @param enabled    {@code true} to enable Legal Hold; {@code false} to lift it
+     */
     @Override
     public void setLegalHold(String bucketName, String objectKey, String versionId, boolean enabled) {
         String resolvedBucket = resolveBucket(bucketName);
@@ -253,6 +299,14 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
         }
     }
 
+    /**
+     * Performs live WORM custody and cryptographic integrity verification by querying MinIO
+     * {@code statObject} metadata (Object Lock mode, retainUntilDate, Legal Hold, deleteMarker)
+     * and recomputing the SHA-256 digest over the persisted binary bytes.
+     *
+     * @param version {@link DocumentVersion} entity carrying expected storage coordinates and SHA-256 hash
+     * @return {@link StorageIntegrityReport} detailing checksum match and live WORM status
+     */
     @Override
     public StorageIntegrityReport verifyObjectIntegrity(DocumentVersion version) {
         String resolvedBucket = resolveBucket(version.getStorageBucket());
@@ -332,6 +386,12 @@ public class MinioS3DocumentStorageAdapter implements DocumentStoragePort {
         }
     }
 
+    /**
+     * Evaluates MinIO S3 connectivity, bucket existence, S3 Object Lock configuration, and
+     * bucket versioning status for administrative readiness monitoring.
+     *
+     * @return {@link StorageHealthStatus} snapshot
+     */
     @Override
     public StorageHealthStatus checkStorageHealth() {
         String bucket = properties.getBucket();

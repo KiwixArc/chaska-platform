@@ -42,6 +42,12 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
     @Value("${security.audit.anchor-path:.context/audit-anchors/latest-audit-anchor.json}")
     private String anchorFilePath;
 
+    /**
+     * Constructs the integrity verification service with audit repository and ACL facade.
+     *
+     * @param immutableAuditLogRepository repository for reading ordered {@link ImmutableAuditLog} rows
+     * @param auditTrailContextFacade     ACL facade used to emit tampering incident events
+     */
     public IntegrityVerificationServiceImpl(
             ImmutableAuditLogRepository immutableAuditLogRepository,
             AuditTrailContextFacade auditTrailContextFacade
@@ -50,6 +56,14 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
         this.auditTrailContextFacade = auditTrailContextFacade;
     }
 
+    /**
+     * Sequentially verifies the entire {@link ImmutableAuditLog} hash chain from genesis to the
+     * latest entry: validates each backward {@code previousRowSignature} link, recalculates every
+     * row's HMAC-SHA256 signature, emits an {@code INTEGRITY_TAMPERING_DETECTED} alert if any
+     * discrepancy is found, and persists an external HMAC-sealed trust anchor when clean.
+     *
+     * @return {@link AuditIntegrityReport} summarizing record count, tamper flag, and diagnostics
+     */
     @Override
     public AuditIntegrityReport verifyCompleteAuditTrail() {
         log.info("[IntegrityVerificationService] Initiating cryptographic audit trail batch verification...");

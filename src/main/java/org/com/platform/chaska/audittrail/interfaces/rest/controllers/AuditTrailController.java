@@ -29,6 +29,11 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * REST controller exposing read-only queries over the append-only, HMAC-SHA256 chained
+ * {@code ImmutableAuditLog}, dynamic {@link AuditEventType} catalog management, and
+ * on-demand forensic integrity verification.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/audit-logs", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(name = "Immutable Audit Trail", description = "Append-only, cryptographic HMAC-SHA256 chained audit logs and forensic integrity verification")
@@ -39,6 +44,15 @@ public class AuditTrailController {
     private final AuditEventTypeCommandService auditEventTypeCommandService;
     private final IntegrityVerificationService integrityVerificationService;
 
+    /**
+     * Constructs the audit trail controller with log query, event-type catalog, and integrity
+     * verification services.
+     *
+     * @param immutableAuditLogQueryService query service for sequential audit log entries
+     * @param auditEventTypeQueryService    query service for dynamic audit event type definitions
+     * @param auditEventTypeCommandService  command service registering custom audit event types
+     * @param integrityVerificationService  forensic HMAC-SHA256 chain verification service
+     */
     public AuditTrailController(
             ImmutableAuditLogQueryService immutableAuditLogQueryService,
             AuditEventTypeQueryService auditEventTypeQueryService,
@@ -51,6 +65,16 @@ public class AuditTrailController {
         this.integrityVerificationService = integrityVerificationService;
     }
 
+    /**
+     * Queries immutable audit trail entries with optional filtering by actor, resource, or event type,
+     * bounded to {@code [1, 1000]} records.
+     *
+     * @param actorId       optional actor account UUID filter
+     * @param resourceId    optional target resource identifier filter
+     * @param eventTypeCode optional {@link AuditEventType} code filter
+     * @param limit         maximum number of entries to return (default {@code 200}, clamped to {@code [1, 1000]})
+     * @return {@code 200 OK} with {@link ImmutableAuditLogResource} entries
+     */
     @GetMapping
     @PreAuthorize("hasAuthority('audit:read')")
     @Operation(
@@ -94,6 +118,13 @@ public class AuditTrailController {
         return ResponseEntity.ok(results);
     }
 
+    /**
+     * Retrieves a single immutable audit log entry by its sequential {@code logId}, including its
+     * {@code rowSignature} and backward {@code previousRowSignature} chain link.
+     *
+     * @param logId sequential audit log identifier
+     * @return {@code 200 OK} with {@link ImmutableAuditLogResource}
+     */
     @GetMapping("/{logId}")
     @PreAuthorize("hasAuthority('audit:read')")
     @Operation(
@@ -112,6 +143,12 @@ public class AuditTrailController {
                 .orElseThrow(() -> ResourceNotFoundException.forEntity("ImmutableAuditLog", logId, "el registro de auditoría"));
     }
 
+    /**
+     * Executes an on-demand cryptographic verification over the entire {@code ImmutableAuditLog}
+     * chain, recalculating every row's HMAC-SHA256 signature and verifying backward chain links.
+     *
+     * @return {@code 200 OK} with the {@link AuditIntegrityReport}
+     */
     @PostMapping("/verifications")
     @PreAuthorize("hasAuthority('audit:verify')")
     @Operation(
@@ -128,6 +165,12 @@ public class AuditTrailController {
         return ResponseEntity.ok(report);
     }
 
+    /**
+     * Lists all registered {@link AuditEventType} definitions, optionally filtered by category.
+     *
+     * @param category optional event category filter (e.g., {@code AUTHENTICATION}, {@code DOCUMENT_OPERATIONS})
+     * @return {@code 200 OK} with {@link AuditEventTypeResource} items
+     */
     @GetMapping("/event-types")
     @PreAuthorize("hasAuthority('audit:read')")
     @Operation(
@@ -150,6 +193,12 @@ public class AuditTrailController {
         return ResponseEntity.ok(resources);
     }
 
+    /**
+     * Registers a new dynamic {@link AuditEventType} in the catalog without requiring redeployment.
+     *
+     * @param resource validated event type definition payload
+     * @return {@code 201 Created} with the newly created {@link AuditEventTypeResource}
+     */
     @PostMapping(value = "/event-types", consumes = MediaType.APPLICATION_JSON_VALUE)
     @PreAuthorize("hasAuthority('audit:manage')")
     @Operation(

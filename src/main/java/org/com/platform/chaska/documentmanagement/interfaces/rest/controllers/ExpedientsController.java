@@ -42,6 +42,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
+/**
+ * REST controller managing archival {@link Expedient} containers (ISO 15489-1) under institutional
+ * {@link DocumentSeries}.
+ * <p>
+ * All endpoints enforce Zero Trust departmental membership and {@link ConfidentialityLevel} clearance
+ * via {@link DocumentAccessGuard}, restricting creation and closure to authorized document lifecycle roles.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/expedients", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(name = "Expedients", description = "Archival expedient containers and lifecycle management (ISO 15489-1 & Zero Trust ABAC)")
@@ -53,6 +60,15 @@ public class ExpedientsController {
     private final RecordDocumentQueryService recordDocumentQueryService;
     private final DocumentAccessGuard documentAccessGuard;
 
+    /**
+     * Constructs the controller with expedient command/query services and Zero Trust access collaborators.
+     *
+     * @param expedientCommandService     command service for opening and closing expedients
+     * @param expedientQueryService       query service for expedient retrieval
+     * @param documentSeriesQueryService  query service used to validate parent series ownership
+     * @param recordDocumentQueryService  query service used to compute document counts per expedient
+     * @param documentAccessGuard         Zero Trust departmental and sensitivity guard
+     */
     public ExpedientsController(
             ExpedientCommandService expedientCommandService,
             ExpedientQueryService expedientQueryService,
@@ -67,6 +83,16 @@ public class ExpedientsController {
         this.documentAccessGuard = documentAccessGuard;
     }
 
+    /**
+     * Lists archival expedients accessible to the caller, filtered by optional department,
+     * document series, and hierarchical sub-department expansion, while enforcing maximum
+     * {@link ConfidentialityLevel} clearance.
+     *
+     * @param departmentId          optional owning department identifier
+     * @param documentSeriesId      optional {@link DocumentSeries} UUID filter
+     * @param includeSubDepartments whether to expand the department filter to authorized descendants
+     * @return {@code 200 OK} with visible {@link ExpedientResource} DTOs
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping
     @Operation(
@@ -143,6 +169,13 @@ public class ExpedientsController {
         return ResponseEntity.ok(resources);
     }
 
+    /**
+     * Retrieves a single archival {@link Expedient} by UUID after verifying departmental membership
+     * and ABAC sensitivity clearance.
+     *
+     * @param expedientId UUID of the target {@link Expedient}
+     * @return {@code 200 OK} with the {@link ExpedientResource} projection
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/{expedientId}")
     @Operation(
@@ -176,6 +209,13 @@ public class ExpedientsController {
         return ResponseEntity.ok(ExpedientResourceAssembler.toResourceFromEntity(expedient, docsCount));
     }
 
+    /**
+     * Opens a new {@link Expedient} in {@code OPEN} status under a target {@link DocumentSeries},
+     * validating departmental authorization and clearance for the requested {@link ConfidentialityLevel}.
+     *
+     * @param resource validated expedient creation payload
+     * @return {@code 201 Created} with the newly created {@link ExpedientResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign')")
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -225,6 +265,13 @@ public class ExpedientsController {
                 .orElseGet(() -> ResponseEntity.badRequest().build());
     }
 
+    /**
+     * Closes an open archival {@link Expedient}, transitioning it to {@code FINISHED} status so no
+     * further documents or digital signatures can be added.
+     *
+     * @param expedientId UUID of the {@link Expedient} to close
+     * @return {@code 200 OK} with the updated {@link ExpedientResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:review', 'documents:sign')")
     @PatchMapping("/{expedientId}/close")
     @Operation(

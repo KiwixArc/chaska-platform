@@ -64,6 +64,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * REST controller managing {@link RecordDocument} archival containers, versioned PDF ingestion into
+ * MinIO WORM storage, ISO 15489-1 lifecycle transitions, S3 Legal Hold toggles, ISO 23081 record
+ * relationships, and cryptographic SHA-256 integrity checks.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/documents", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(name = "Record Documents", description = "ISO 15489-1 & ISO 23081 archival record containers, versioned PDF ingestion into MinIO WORM storage, lifecycle transitions, and cryptographic integrity checks")
@@ -73,6 +78,13 @@ public class RecordDocumentsController {
     private final RecordDocumentQueryService recordDocumentQueryService;
     private final SignatureEngineExternalService signatureEngineExternalService;
 
+    /**
+     * Constructs the controller with document command/query services and the SignatureEngine ACL.
+     *
+     * @param recordDocumentCommandService   command service handling document mutations and WORM storage
+     * @param recordDocumentQueryService     query service handling document retrieval and integrity checks
+     * @param signatureEngineExternalService ACL service summarizing signature readiness on latest versions
+     */
     public RecordDocumentsController(
             RecordDocumentCommandService recordDocumentCommandService,
             RecordDocumentQueryService recordDocumentQueryService,
@@ -83,6 +95,12 @@ public class RecordDocumentsController {
         this.signatureEngineExternalService = signatureEngineExternalService;
     }
 
+    /**
+     * Inspects MinIO S3 WORM storage connectivity, bucket existence, Object Lock enablement,
+     * and bucket versioning configuration.
+     *
+     * @return {@code 200 OK} with the {@link StorageHealthResource} readiness report
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/storage/health")
     @Operation(
@@ -100,6 +118,17 @@ public class RecordDocumentsController {
         return ResponseEntity.ok(RecordDocumentResourceAssembler.toStorageHealthResource(health));
     }
 
+    /**
+     * Lists archival {@link RecordDocument} containers visible to the caller, filtered by optional
+     * department, expedient, lifecycle state, confidentiality level, and text search term.
+     *
+     * @param departmentId    optional owning department identifier
+     * @param expedientId     optional parent {@code Expedient} UUID
+     * @param state           optional {@link DocumentLifecycleState} filter on the latest version
+     * @param confidentiality optional {@link ConfidentialityLevel} filter
+     * @param search          optional case-insensitive substring match on code, title, or expedient code
+     * @return {@code 200 OK} with enriched {@link RecordDocumentResource} items
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping
     @Operation(
@@ -128,6 +157,13 @@ public class RecordDocumentsController {
         return ResponseEntity.ok(resources);
     }
 
+    /**
+     * Retrieves full ISO 23081 archival metadata, version history, and signature summary for a
+     * {@link RecordDocument} by its UUID.
+     *
+     * @param documentId UUID of the target {@link RecordDocument}
+     * @return {@code 200 OK} with the enriched {@link RecordDocumentResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/{documentId}")
     @Operation(
@@ -151,6 +187,12 @@ public class RecordDocumentsController {
                 .orElseThrow(() -> ResourceNotFoundException.forEntity("RecordDocument", documentId, "el documento institucional"));
     }
 
+    /**
+     * Retrieves a {@link RecordDocument} by its unique institutional code (e.g., {@code DOC-2026-0001}).
+     *
+     * @param documentCode institutional record code
+     * @return {@code 200 OK} with the enriched {@link RecordDocumentResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/by-code/{documentCode}")
     @Operation(
@@ -174,6 +216,21 @@ public class RecordDocumentsController {
                 .orElseThrow(() -> ResourceNotFoundException.forEntity("RecordDocument", documentCode, "el documento institucional"));
     }
 
+    /**
+     * Ingests a new PDF binary as version {@code v1} of a new {@link RecordDocument} inside an open
+     * {@code Expedient}, persisting it in MinIO WORM storage and capturing ISO 23081 metadata.
+     *
+     * @param file             uploaded PDF multipart file
+     * @param expedientId      target open {@code Expedient} UUID
+     * @param documentCode     optional explicit institutional code (auto-generated when omitted)
+     * @param title            document title
+     * @param semanticSummary  optional archival description
+     * @param legalMandate     institutional legal mandate metadata
+     * @param businessActivity institutional business activity metadata
+     * @param confidentiality  optional {@link ConfidentialityLevel} (defaults to parent expedient level)
+     * @param request          HTTP servlet request used to resolve client IP for forensic auditing
+     * @return {@code 201 Created} with the persisted {@link RecordDocumentResource}
+     */
     @PreAuthorize("hasAuthority('documents:create')")
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(
@@ -237,6 +294,13 @@ public class RecordDocumentsController {
                 .body(toEnrichedResource(created));
     }
 
+    /**
+     * Lists all immutable {@link DocumentVersion} entries ({@code v1..vn}) belonging to a
+     * {@link RecordDocument} in ascending version order.
+     *
+     * @param documentId UUID of the parent {@link RecordDocument}
+     * @return {@code 200 OK} with chronological {@link DocumentVersionResource} items
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/{documentId}/versions")
     @Operation(
@@ -261,6 +325,16 @@ public class RecordDocumentsController {
         return ResponseEntity.ok(versions);
     }
 
+    /**
+     * Appends a new immutable PDF version to an unsealed {@link RecordDocument} without overwriting
+     * prior versions in MinIO WORM storage.
+     *
+     * @param documentId      UUID of the parent {@link RecordDocument}
+     * @param file            revised PDF multipart file
+     * @param confidentiality optional {@link ConfidentialityLevel} override
+     * @param request         HTTP servlet request used to resolve client IP
+     * @return {@code 201 Created} with the newly created {@link DocumentVersionResource}
+     */
     @PreAuthorize("hasAuthority('documents:create')")
     @PostMapping(value = "/{documentId}/versions", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(
@@ -312,6 +386,16 @@ public class RecordDocumentsController {
                 .body(RecordDocumentResourceAssembler.toVersionResource(created));
     }
 
+    /**
+     * Streams the verified PDF binary of a specific {@link DocumentVersion} from MinIO WORM storage
+     * after enforcing Zero Trust ABAC access, optional Step-Up PIN verification, and live SHA-256
+     * checksum matching.
+     *
+     * @param documentId UUID of the parent {@link RecordDocument}
+     * @param versionId  UUID of the target {@link DocumentVersion}
+     * @param download   when {@code true}, returns {@code Content-Disposition: attachment}; otherwise {@code inline}
+     * @return {@code 200 OK} with the PDF byte stream and {@code X-Content-SHA256} integrity header
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping(value = "/{documentId}/versions/{versionId}/content", produces = {MediaType.APPLICATION_PDF_VALUE, MediaType.APPLICATION_JSON_VALUE})
     @Operation(
@@ -355,6 +439,14 @@ public class RecordDocumentsController {
         return new ResponseEntity<>(payload.content(), headers, HttpStatus.OK);
     }
 
+    /**
+     * Executes live WORM Object Lock and SHA-256 cryptographic checksum verification against MinIO
+     * for a specific {@link DocumentVersion}.
+     *
+     * @param documentId UUID of the parent {@link RecordDocument}
+     * @param versionId  UUID of the target {@link DocumentVersion}
+     * @return {@code 200 OK} with the {@link StorageIntegrityVerificationResource} report
+     */
     @PreAuthorize("hasAnyAuthority('audit:verify', 'documents:review', 'documents:sign', 'documents:create')")
     @PostMapping("/{documentId}/versions/{versionId}/verify-integrity")
     @Operation(
@@ -381,6 +473,15 @@ public class RecordDocumentsController {
         return ResponseEntity.ok(RecordDocumentResourceAssembler.toIntegrityVerificationResource(report));
     }
 
+    /**
+     * Transitions the latest {@link DocumentVersion} of a {@link RecordDocument} along the ISO 15489-1
+     * lifecycle state machine and applies strict WORM {@code COMPLIANCE} sealing when reaching
+     * {@code SIGNED}, {@code ARCHIVED}, or {@code DEEP_ARCHIVED}.
+     *
+     * @param documentId UUID of the target {@link RecordDocument}
+     * @param resource   request payload specifying {@code targetState}
+     * @return {@code 200 OK} with the updated {@link RecordDocumentResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign', 'organizations:manage')")
     @PatchMapping(value = "/{documentId}/state", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -425,6 +526,14 @@ public class RecordDocumentsController {
         return RecordDocumentResourceAssembler.toResourceFromEntity(doc, signatureSummary);
     }
 
+    /**
+     * Enables or disables an indefinite S3 Object Lock Legal Hold on a {@link DocumentVersion}.
+     *
+     * @param documentId UUID of the parent {@link RecordDocument}
+     * @param versionId  UUID of the target {@link DocumentVersion}
+     * @param resource   payload specifying {@code legalHoldActive} and optional {@code reason}
+     * @return {@code 200 OK} with the updated {@link DocumentVersionResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:sign', 'audit:manage', 'security:manage', 'organizations:manage')")
     @PatchMapping(value = "/{documentId}/versions/{versionId}/legal-hold", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -452,6 +561,13 @@ public class RecordDocumentsController {
         return ResponseEntity.ok(RecordDocumentResourceAssembler.toVersionResource(updated));
     }
 
+    /**
+     * Lists all ISO 23081 archival relationships ({@code ANNEX}, {@code SUPERSEDES},
+     * {@code REPLIES_TO}, {@code SUPPORTS}) in which the specified document participates.
+     *
+     * @param documentId UUID of the target {@link RecordDocument}
+     * @return {@code 200 OK} with {@link RecordRelationshipResource} entries
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/{documentId}/relationships")
     @Operation(
@@ -474,6 +590,14 @@ public class RecordDocumentsController {
         return ResponseEntity.ok(resources);
     }
 
+    /**
+     * Creates a directed ISO 23081 archival relationship from {@code documentId} to a target
+     * {@link RecordDocument}.
+     *
+     * @param documentId UUID of the source {@link RecordDocument}
+     * @param resource   payload specifying {@code targetDocumentId} and {@code relationType}
+     * @return {@code 201 Created} with the persisted {@link RecordRelationshipResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign')")
     @PostMapping(value = "/{documentId}/relationships", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(

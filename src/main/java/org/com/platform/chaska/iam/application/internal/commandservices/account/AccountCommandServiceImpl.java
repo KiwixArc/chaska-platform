@@ -28,6 +28,14 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+/**
+ * Application command service managing IAM {@link Account} provisioning, 12-hour collaborator
+ * onboarding invitations, {@link BusinessProfile} reassignments, and account status governance.
+ * <p>
+ * Atomically coordinates IAM {@link Account} creation with institutional {@link User} directory
+ * provisioning across bounded contexts via {@link UsersExternalService} and emits audited IAM
+ * events through {@link AuditTrailExternalService}.
+ */
 @Service
 @Transactional
 public class AccountCommandServiceImpl implements AccountCommandService {
@@ -39,6 +47,9 @@ public class AccountCommandServiceImpl implements AccountCommandService {
     private final AuditTrailExternalService auditTrailExternalService;
     private final AccountOnboardingInvitationRepository onboardingInvitationRepository;
 
+    /**
+     * Convenience constructor for legacy/unit tests without audit or onboarding repositories.
+     */
     public AccountCommandServiceImpl(
             AccountRepository accountRepository,
             BusinessProfileRepository businessProfileRepository,
@@ -48,6 +59,9 @@ public class AccountCommandServiceImpl implements AccountCommandService {
         this(accountRepository, businessProfileRepository, hashingService, usersExternalService, null, null);
     }
 
+    /**
+     * Convenience constructor with audit trail support for unit testing.
+     */
     public AccountCommandServiceImpl(
             AccountRepository accountRepository,
             BusinessProfileRepository businessProfileRepository,
@@ -58,6 +72,10 @@ public class AccountCommandServiceImpl implements AccountCommandService {
         this(accountRepository, businessProfileRepository, hashingService, usersExternalService, auditTrailExternalService, null);
     }
 
+    /**
+     * Primary Spring-injected constructor wiring account, profile, invitation repositories,
+     * BCrypt password hashing, and Users/AuditTrail ACL adapters.
+     */
     @Autowired
     public AccountCommandServiceImpl(
             AccountRepository accountRepository,
@@ -75,12 +93,26 @@ public class AccountCommandServiceImpl implements AccountCommandService {
         this.onboardingInvitationRepository = onboardingInvitationRepository;
     }
 
+    /**
+     * Atomically provisions a new IAM {@link Account} and its linked institutional {@link User}
+     * directory profile after enforcing username, DNI, and email uniqueness.
+     *
+     * @param command account creation command
+     * @return the persisted {@link Account} wrapped in {@link Optional}
+     */
     @Override
     public Optional<Account> handle(CreateAccountCommand command) {
         Account savedAccount = provisionAccountInternal(command, null, null);
         return Optional.of(savedAccount);
     }
 
+    /**
+     * Creates a single-use 12-hour {@link AccountOnboardingInvitation}, revoking any previously
+     * active invitation for the same DNI or institutional email.
+     *
+     * @param command invitation creation command
+     * @return the persisted {@link AccountOnboardingInvitation} wrapped in {@link Optional}
+     */
     @Override
     public Optional<AccountOnboardingInvitation> handle(CreateAccountOnboardingInvitationCommand command) {
         if (onboardingInvitationRepository == null) {
@@ -154,6 +186,13 @@ public class AccountCommandServiceImpl implements AccountCommandService {
         return Optional.of(saved);
     }
 
+    /**
+     * Completes an active 12-hour onboarding invitation by provisioning the {@link Account} and
+     * linked {@link User} (including secondary departments) and marking the token as consumed.
+     *
+     * @param command onboarding completion command
+     * @return the provisioned {@link Account} wrapped in {@link Optional}
+     */
     @Override
     public Optional<Account> handle(CompleteAccountOnboardingCommand command) {
         if (onboardingInvitationRepository == null) {
@@ -300,6 +339,13 @@ public class AccountCommandServiceImpl implements AccountCommandService {
         return savedAccount;
     }
 
+    /**
+     * Reassigns the {@link BusinessProfile} of an existing {@link Account} and emits an audited
+     * {@code ACCOUNT_PROFILE_CHANGED} event.
+     *
+     * @param command business profile reassignment command
+     * @return the updated {@link Account} wrapped in {@link Optional}
+     */
     @Override
     public Optional<Account> handle(UpdateAccountBusinessProfileCommand command) {
         Account account = accountRepository.findById(command.accountId())
@@ -337,6 +383,13 @@ public class AccountCommandServiceImpl implements AccountCommandService {
         return Optional.of(saved);
     }
 
+    /**
+     * Activates or deactivates an institutional {@link Account} and emits an audited
+     * {@code ACCOUNT_STATUS_CHANGED} event.
+     *
+     * @param command account status update command
+     * @return the updated {@link Account} wrapped in {@link Optional}
+     */
     @Override
     public Optional<Account> handle(UpdateAccountStatusCommand command) {
         Account account = accountRepository.findById(command.accountId())

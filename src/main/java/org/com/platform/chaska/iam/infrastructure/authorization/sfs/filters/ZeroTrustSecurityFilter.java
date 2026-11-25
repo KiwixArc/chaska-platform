@@ -39,10 +39,18 @@ import java.util.stream.Collectors;
 
 /**
  * Dual-Mode Zero Trust Security Filter (NIST SP 800-207):
- * 1. Primary: Validates stateless Bearer JWT access tokens issued at login.
- * 2. Secondary / Perimeter: Validates Cloudflare Access mTLS client certificate headers (X-Client-Cert-DNI).
- * 3. Enforces continuous hardware token presence (DNIe 3.0 via HardwareTokenSession), IP resolution,
- *    and populates Spring SecurityContext with both macro RoleType authorities and atomic SystemPermission authorities.
+ * <ol>
+ *   <li><b>Primary Mode (Stateless Bearer JWT):</b> Validates JWT access tokens issued at login,
+ *       verifies the bound {@link HardwareTokenSession} has not been revoked and remains within the
+ *       120-second hardware heartbeat timeout, and rejects revoked/expired tokens with HTTP 401.</li>
+ *   <li><b>Secondary / Perimeter Mode (mTLS Header):</b> Supports Cloudflare Access perimeter
+ *       {@code X-Client-Cert-DNI} authentication when direct mTLS termination is active.</li>
+ *   <li><b>Context &amp; Correlation Propagation:</b> Propagates {@code X-Correlation-Id} into SLF4J
+ *       MDC and response headers, reads {@code X-Target-Sensitivity} and
+ *       {@code X-Step-Up-Pin-Verified}, resolves the client IP, and populates Spring SecurityContext
+ *       with both {@code ROLE_*} and atomic {@link SystemPermission} authorities alongside a
+ *       {@link SecurityContext} details record.</li>
+ * </ol>
  */
 @Slf4j
 @Component
@@ -61,6 +69,14 @@ public class ZeroTrustSecurityFilter extends OncePerRequestFilter {
     private final HardwareTokenSessionRepository hardwareTokenSessionRepository;
     private final UsersExternalService usersExternalService;
 
+    /**
+     * Constructs the Zero Trust security filter with JWT, account, hardware session, and ACL dependencies.
+     *
+     * @param jwtTokenProvider               JWT parser and validator
+     * @param accountRepository              IAM account lookup repository for perimeter mTLS mode
+     * @param hardwareTokenSessionRepository hardware session repository checking card presence and heartbeat
+     * @param usersExternalService           Users ACL adapter resolving userId and departmentId in mTLS mode
+     */
     public ZeroTrustSecurityFilter(
             JwtTokenProvider jwtTokenProvider,
             AccountRepository accountRepository,
@@ -73,6 +89,14 @@ public class ZeroTrustSecurityFilter extends OncePerRequestFilter {
         this.usersExternalService = usersExternalService;
     }
 
+    /**
+     * Assigns or propagates the request correlation identifier in MDC and delegates execution
+     * to the dual-mode Zero Trust authentication chain, guaranteeing MDC cleanup on exit.
+     *
+     * @param request     incoming HTTP servlet request
+     * @param response    outgoing HTTP servlet response
+     * @param filterChain remaining servlet filter chain
+     */
     @Override
     protected void doFilterInternal(
             HttpServletRequest request,

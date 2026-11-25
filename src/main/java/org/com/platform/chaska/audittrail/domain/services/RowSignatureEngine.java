@@ -12,15 +12,20 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Deterministic HMAC-SHA256 cryptographic engine for Project Ch'asca audit trail.
- * Concatena los campos clave del evento canónico y calcula/verifica la firma digital
- * de cada fila (row_signature) encadenada a la fila precedente.
+ * Deterministic HMAC-SHA256 cryptographic engine for Project Ch'asca's immutable audit trail.
+ * <p>
+ * Concatenates canonical event attributes with escaped field delimiters and computes/verifies the
+ * sequential {@code row_signature} chained to {@code previous_row_signature} (starting from
+ * {@link #GENESIS_SIGNATURE}), ensuring tamper-evidence against direct database modifications.
  */
 @Component
 public class RowSignatureEngine {
 
+    /** JCA MAC algorithm identifier used to seal each audit trail entry. */
     public static final String HMAC_ALGORITHM = "HmacSHA256";
+    /** Deterministic 64-hex-zero genesis anchor used by the very first audit trail row. */
     public static final String GENESIS_SIGNATURE = "0000000000000000000000000000000000000000000000000000000000000000";
+    /** Global JVM monitor synchronizing audit chain tip reads and writes to prevent chain forks. */
     public static final Object AUDIT_CHAIN_LOCK = new Object();
 
     /**

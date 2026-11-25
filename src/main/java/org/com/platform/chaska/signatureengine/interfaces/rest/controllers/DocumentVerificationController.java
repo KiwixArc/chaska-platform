@@ -43,6 +43,11 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 import java.util.UUID;
 
+/**
+ * REST controller orchestrating document verification, eligible signer discovery, signature slot
+ * lifecycle management, PAdES incremental {@code /ByteRange} digest preparation, DNIe 3.0 digital
+ * signature registration, and three-layer forensic integrity comparison for a {@code DocumentVersion}.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/document-versions/{versionId}", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(
@@ -57,6 +62,15 @@ public class DocumentVerificationController {
     private final DocumentIntegrityComparisonService documentIntegrityComparisonService;
     private final IamExternalService iamExternalService;
 
+    /**
+     * Constructs the verification and signature controller with its required domain services and IAM ACL.
+     *
+     * @param documentVerificationSummaryService  service aggregating viewer verification reports
+     * @param signatureSlotQueryService           query service evaluating slots and eligible signers
+     * @param signatureSlotCommandService         command service orchestrating slot mutations and PAdES signing
+     * @param documentIntegrityComparisonService  service performing three-layer SHA-256 and HMAC comparison
+     * @param iamExternalService                  ACL adapter resolving the authenticated caller profile
+     */
     public DocumentVerificationController(
             DocumentVerificationSummaryService documentVerificationSummaryService,
             SignatureSlotQueryService signatureSlotQueryService,
@@ -71,6 +85,15 @@ public class DocumentVerificationController {
         this.iamExternalService = iamExternalService;
     }
 
+    /**
+     * Generates a consolidated verification summary for the Document Viewer, combining signature slot
+     * readiness, archival retention validity, X.509 certificate status, RFC 3161 TSA timestamping,
+     * and three-layer integrity verification.
+     *
+     * @param versionId      UUID of the target {@code DocumentVersion}
+     * @param certificatePem optional PEM/Base64 X.509 certificate for live CRL/OCSP evaluation
+     * @return {@code 200 OK} with {@link DocumentViewerSummaryResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/viewer-summary")
     @Operation(
@@ -97,6 +120,13 @@ public class DocumentVerificationController {
         return ResponseEntity.ok(DocumentVerificationResourceAssembler.toViewerSummaryResource(report));
     }
 
+    /**
+     * Evaluates signature slots (persisted or scanned read-only from PDF {@code [[SIG:ROLE:DNI]]}
+     * anchors) and determines whether the authenticated caller is eligible to sign.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @return {@code 200 OK} with {@link DocumentSignatureStatusResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/signature-status")
     @Operation(
@@ -121,6 +151,13 @@ public class DocumentVerificationController {
         return ResponseEntity.ok(DocumentVerificationResourceAssembler.toSignatureStatusResource(report));
     }
 
+    /**
+     * Lists active institutional collaborators eligible to sign or review the target
+     * {@code DocumentVersion} based on department hierarchy and RBAC permissions.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @return {@code 200 OK} with {@link EligibleSignerResource} items
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/eligible-signers")
     @Operation(
@@ -147,6 +184,15 @@ public class DocumentVerificationController {
         return ResponseEntity.ok(signers);
     }
 
+    /**
+     * Persists a new {@code SignatureSlot} on the latest unsealed {@code DocumentVersion},
+     * optionally bound to a specific active collaborator, and advances {@code DRAFT} versions
+     * to {@code IN_REVIEW} or {@code PENDING_SIGNATURE}.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @param resource  slot definition payload including role, optional assignee, and PDF coordinates
+     * @return {@code 201 Created} with the updated {@link DocumentSignatureStatusResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign', 'security:manage')")
     @PostMapping(value = "/signature-slots", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -188,6 +234,15 @@ public class DocumentVerificationController {
                 .body(DocumentVerificationResourceAssembler.toSignatureStatusResource(updatedStatus));
     }
 
+    /**
+     * Prepares an incremental PDF {@code /Sig} dictionary ({@code /SubFilter /adbe.pkcs7.detached})
+     * with the institutional visual stamp and returns the exact SHA-256 digest of the
+     * {@code /ByteRange} stream to be signed locally by {@code KILLAgent}.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @param resource  optional payload specifying {@code slotId} to target a specific slot
+     * @return {@code 200 OK} with {@link PreparedDigitalSignatureResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign', 'security:manage')")
     @PostMapping(value = "/signatures/prepare", produces = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -222,6 +277,15 @@ public class DocumentVerificationController {
         ));
     }
 
+    /**
+     * Verifies and registers a hardware DNIe 3.0 digital signature over a prepared or direct
+     * document digest, attaches an RFC 3161 TSA timestamp, embeds the CMS/PAdES signature and visual
+     * stamp, stores the signed PDF in MinIO WORM storage, and seals the version when all slots complete.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @param resource  cryptographic signature proof, X.509 certificate PEM, and signer metadata
+     * @return {@code 200 OK} with the refreshed {@link DocumentViewerSummaryResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign', 'security:manage')")
     @PostMapping(value = "/signatures", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -263,6 +327,15 @@ public class DocumentVerificationController {
         return ResponseEntity.ok(DocumentVerificationResourceAssembler.toViewerSummaryResource(updatedSummary));
     }
 
+    /**
+     * Rejects a {@code PENDING} signature slot with an audited justification, enforcing slot
+     * assignment and role eligibility checks.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @param slotId    UUID of the {@code SignatureSlot} to reject
+     * @param resource  payload containing the mandatory {@code rejectionReason}
+     * @return {@code 200 OK} with the updated {@link DocumentSignatureStatusResource}
+     */
     @PreAuthorize("hasAnyAuthority('documents:review', 'documents:sign', 'security:manage')")
     @PostMapping(value = "/signature-slots/{slotId}/reject", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
@@ -303,6 +376,14 @@ public class DocumentVerificationController {
         return ResponseEntity.ok(DocumentVerificationResourceAssembler.toSignatureStatusResource(updatedStatus));
     }
 
+    /**
+     * Executes a three-layer forensic comparison across (1) MinIO WORM binary vs. version metadata,
+     * (2) version metadata vs. PAdES/TSA evidence, and (3) version metadata vs. the HMAC-SHA256
+     * chained {@code ImmutableAuditLog}.
+     *
+     * @param versionId UUID of the target {@code DocumentVersion}
+     * @return {@code 200 OK} with {@link DocumentIntegrityComparisonResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/integrity-comparison")
     @Operation(

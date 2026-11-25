@@ -28,6 +28,13 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+/**
+ * REST controller implementing the Zero Trust two-phase authentication protocol and continuous
+ * hardware token re-authentication flows for DNIe 3.0 smart cards.
+ * <p>
+ * The backend never connects directly to {@code KILLAgent}; the SPA bridges cryptographic
+ * challenges and hardware proofs over {@code /api/v1/authentication/**}.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/authentication", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(name = "Authentication", description = "Zero Trust 2-Phase Login with Institutional Credentials and DNIe 3.0 Hardware Challenge-Response")
@@ -35,10 +42,23 @@ public class AuthenticationController {
 
     private final AuthenticationCommandService authenticationCommandService;
 
+    /**
+     * Constructs the authentication controller with its IAM command service.
+     *
+     * @param authenticationCommandService service orchestrating challenge issuance, sign-in, and hardware re-authentication
+     */
     public AuthenticationController(AuthenticationCommandService authenticationCommandService) {
         this.authenticationCommandService = authenticationCommandService;
     }
 
+    /**
+     * Phase 1 of Zero Trust login: validates institutional credentials and issues an ephemeral
+     * single-use cryptographic challenge nonce (TTL 3 minutes) bound to the verified account.
+     *
+     * @param resource    username and password credentials payload
+     * @param httpRequest incoming servlet request used for forensic client IP extraction
+     * @return {@code 201 Created} with the issued {@link AuthenticationChallengeResource}
+     */
     @PostMapping(value = "/challenges", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
             summary = "Phase 1: Validate institutional credentials and issue temporary Challenge Nonce",
@@ -63,6 +83,15 @@ public class AuthenticationController {
                 .body(AuthenticationResourceAssembler.toResourceFromEntity(challenge));
     }
 
+    /**
+     * Phase 2 of Zero Trust login: verifies the DNIe 3.0 signed nonce cryptogram, cross-checks the
+     * certificate DNI against the account, validates real-time RENIEC OCSP/CRL status, and opens
+     * an active {@code HardwareTokenSession} with a short-lived Bearer JWT.
+     *
+     * @param resource    nonce, hardware signature, X.509 PEM certificate, and WebSocket session metadata
+     * @param httpRequest incoming servlet request used for forensic client IP extraction
+     * @return {@code 200 OK} with {@link AuthenticatedSessionResource}, or {@code 401 Unauthorized} on failure
+     */
     @PostMapping(value = "/sign-in", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(
             summary = "Phase 2: Complete login with DNIe 3.0 hardware cryptogram and RENIEC OCSP/CRL",
@@ -92,6 +121,13 @@ public class AuthenticationController {
                 .orElseGet(() -> ResponseEntity.status(HttpStatus.UNAUTHORIZED).build());
     }
 
+    /**
+     * Issues a temporary single-use challenge nonce (TTL 2 minutes) for an already authenticated
+     * collaborator to unlock their session after reinserting their DNIe 3.0 smart card.
+     *
+     * @param httpRequest incoming servlet request used for forensic client IP extraction
+     * @return {@code 201 Created} with the issued {@link AuthenticationChallengeResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @PostMapping(value = "/reauth-challenges")
     @Operation(
@@ -115,6 +151,15 @@ public class AuthenticationController {
                 .body(AuthenticationResourceAssembler.toResourceFromEntity(challenge));
     }
 
+    /**
+     * Verifies a reinserted DNIe 3.0 hardware re-authentication cryptogram, enforces same-DNI
+     * identity matching and RENIEC OCSP/CRL validity, and refreshes the active
+     * {@code HardwareTokenSession} heartbeat.
+     *
+     * @param resource    hardware re-authentication proof payload
+     * @param httpRequest incoming servlet request used for forensic client IP extraction
+     * @return {@code 200 OK} with {@link HardwareReauthVerificationResource}
+     */
     @PreAuthorize("isAuthenticated()")
     @PostMapping(value = "/reauth-verify", consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(

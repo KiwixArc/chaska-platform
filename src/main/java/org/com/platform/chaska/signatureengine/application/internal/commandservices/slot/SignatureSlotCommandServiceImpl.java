@@ -75,6 +75,16 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * Application command service orchestrating {@link SignatureSlot} creation, PDF anchor tag
+ * scanning ({@code [[SIG:ROLE:DNI]]}), slot rejection, PAdES incremental {@code /ByteRange}
+ * digest preparation, and DNIe 3.0 cryptographic signature verification with RFC 3161 TSA
+ * timestamping and MinIO WORM sealing.
+ * <p>
+ * Maintains an in-memory map of ephemeral {@link PreparedPadesSignature} sessions keyed by
+ * {@code documentVersionId:byteRangeSha256}, automatically evicting expired entries prior to
+ * preparation and completion.
+ */
 @Slf4j
 @Service
 @Transactional
@@ -102,6 +112,10 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
     private final TimeStampingService timeStampingService;
     private final ConcurrentMap<String, PreparedPadesSignature> preparedSignatures = new ConcurrentHashMap<>();
 
+    /**
+     * Constructs the signature engine command service with repositories, cross-context ACLs,
+     * PDF rendering/scanning ports, X.509 certificate validator, and RFC 3161 TSA client.
+     */
     public SignatureSlotCommandServiceImpl(
             SignatureSlotRepository signatureSlotRepository,
             DigitalSignatureRecordRepository digitalSignatureRecordRepository,
@@ -126,6 +140,14 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         this.timeStampingService = timeStampingService;
     }
 
+    /**
+     * Creates a new {@link SignatureSlot} on an open, unsealed {@link DocumentVersion}, validating
+     * caller privileges, target assignee status, and transitioning {@code DRAFT} versions to
+     * {@code IN_REVIEW} or {@code PENDING_SIGNATURE}.
+     *
+     * @param command slot creation command
+     * @return the persisted {@link SignatureSlot} wrapped in {@link Optional}
+     */
     @Override
     public Optional<SignatureSlot> handle(CreateSignatureSlotCommand command) {
         Objects.requireNonNull(command, "CreateSignatureSlotCommand must not be null");
@@ -207,6 +229,13 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         return Optional.of(saved);
     }
 
+    /**
+     * Scans PDF semantic signature anchor tags ({@code [[SIG:ROLE:DNI]]}) when no slots exist yet
+     * on the target {@link DocumentVersion} and persists the resulting {@link SignatureSlot} records.
+     *
+     * @param command anchor detection command
+     * @return existing or newly persisted {@link SignatureSlot} list
+     */
     @Override
     public List<SignatureSlot> handle(DetectSignatureSlotsCommand command) {
         Objects.requireNonNull(command, "DetectSignatureSlotsCommand must not be null");
@@ -237,6 +266,13 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         return persistDetectedAnchors(version, anchors);
     }
 
+    /**
+     * Marks an eligible {@code PENDING} {@link SignatureSlot} as {@code REJECTED} and emits a
+     * synchronous {@code SIG_REJECTED} forensic audit log entry.
+     *
+     * @param command slot rejection command with mandatory reason
+     * @return the updated {@link SignatureSlot} wrapped in {@link Optional}
+     */
     @Override
     public Optional<SignatureSlot> handle(RejectSignatureSlotCommand command) {
         Objects.requireNonNull(command, "RejectSignatureSlotCommand must not be null");
@@ -324,6 +360,15 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         return Optional.of(saved);
     }
 
+    /**
+     * Prepares an incremental PAdES {@code /Sig} dictionary ({@code /SubFilter /adbe.pkcs7.detached})
+     * with the visual institutional stamp and caches the {@link PreparedPadesSignature} session so
+     * {@code KILLAgent} can sign the exact {@code /ByteRange} SHA-256 digest.
+     *
+     * @param documentVersionId UUID of the target {@link DocumentVersion}
+     * @param requestedSlotId   optional explicit {@link SignatureSlot} UUID
+     * @return {@link PreparedSignatureDigestReport} containing the {@code /ByteRange} SHA-256 digest
+     */
     @Override
     public PreparedSignatureDigestReport prepareSignatureDigest(UUID documentVersionId, UUID requestedSlotId) {
         Objects.requireNonNull(documentVersionId, "documentVersionId must not be null");
@@ -430,6 +475,16 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         );
     }
 
+    /**
+     * Verifies the submitted X.509 certificate and DNIe 3.0 cryptographic signature against either
+     * a prepared {@code /ByteRange} digest or the raw version SHA-256, acquires an RFC 3161 TSA
+     * timestamp over {@code SignerInfo.encryptedDigest}, embeds the CMS/PAdES container and visual
+     * stamp, persists the signed PDF into MinIO WORM {@code COMPLIANCE} storage, and seals the
+     * version if all slots are completed.
+     *
+     * @param command digital signature registration command
+     * @return the persisted {@link DigitalSignatureRecord} wrapped in {@link Optional}
+     */
     @Override
     public Optional<DigitalSignatureRecord> handle(RegisterDigitalSignatureCommand command) {
         Objects.requireNonNull(command, "RegisterDigitalSignatureCommand must not be null");

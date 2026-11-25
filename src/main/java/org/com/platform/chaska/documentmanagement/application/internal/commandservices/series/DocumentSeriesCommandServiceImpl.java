@@ -15,6 +15,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Optional;
 
+/**
+ * Application command service responsible for provisioning {@link DocumentSeries} archival
+ * classifications bound to an organizational {@link Department} and reusable {@link Series} taxonomy.
+ */
 @Service
 @Transactional
 public class DocumentSeriesCommandServiceImpl implements DocumentSeriesCommandService {
@@ -23,6 +27,13 @@ public class DocumentSeriesCommandServiceImpl implements DocumentSeriesCommandSe
     private final SeriesRepository seriesRepository;
     private final UsersExternalService usersExternalService;
 
+    /**
+     * Constructs the service with archival repositories and the Users ACL adapter.
+     *
+     * @param documentSeriesRepository repository for {@link DocumentSeries} entities
+     * @param seriesRepository         repository for canonical {@link Series} names
+     * @param usersExternalService     ACL service verifying target {@link Department} existence
+     */
     public DocumentSeriesCommandServiceImpl(
             DocumentSeriesRepository documentSeriesRepository,
             SeriesRepository seriesRepository,
@@ -33,6 +44,13 @@ public class DocumentSeriesCommandServiceImpl implements DocumentSeriesCommandSe
         this.usersExternalService = usersExternalService;
     }
 
+    /**
+     * Creates a new {@link DocumentSeries} after validating target department existence and series
+     * code uniqueness, reusing or creating the canonical {@link Series} classification entry.
+     *
+     * @param command series creation command
+     * @return the persisted {@link DocumentSeries} wrapped in {@link Optional}
+     */
     @Override
     public Optional<DocumentSeries> handle(CreateSeriesCommand command) {
         Department department = usersExternalService.fetchDepartmentById(command.departmentId())

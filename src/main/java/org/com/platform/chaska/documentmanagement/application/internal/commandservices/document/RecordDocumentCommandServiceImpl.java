@@ -50,6 +50,14 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
+/**
+ * Application command service implementing {@link RecordDocumentCommandService}.
+ * <p>
+ * Coordinates PDFBox structural inspection, server-side SHA-256 digest computation,
+ * MinIO S3 WORM object persistence (GOVERNANCE/COMPLIANCE Object Lock &amp; Legal Hold),
+ * Zero Trust ABAC enforcement via {@link DocumentAccessGuard}, ISO 23081 metadata/relationship
+ * tracking, and asynchronous/synchronous forensic audit event emission.
+ */
 @Slf4j
 @Service
 @Transactional
@@ -67,6 +75,9 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
     private final MinioStorageProperties storageProperties;
     private final ApplicationEventPublisher applicationEventPublisher;
 
+    /**
+     * Convenience constructor for unit testing without an {@link ApplicationEventPublisher}.
+     */
     public RecordDocumentCommandServiceImpl(
             RecordDocumentRepository recordDocumentRepository,
             ExpedientRepository expedientRepository,
@@ -94,6 +105,10 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         );
     }
 
+    /**
+     * Primary Spring-injected constructor wiring repositories, storage/PDF ports, ABAC guard,
+     * cross-context ACL services, storage configuration, and domain event publisher.
+     */
     @Autowired
     public RecordDocumentCommandServiceImpl(
             RecordDocumentRepository recordDocumentRepository,
@@ -121,6 +136,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         this.applicationEventPublisher = applicationEventPublisher;
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(CreateDocumentCommand command) {
         if (recordDocumentRepository.existsByDocumentCode(command.documentCode())) {
@@ -149,6 +165,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return Optional.of(saved);
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(UploadDocumentBinaryCommand command) {
         Expedient expedient = expedientRepository.findById(command.expedientId())
@@ -295,6 +312,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return Optional.of(saved);
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<DocumentVersion> handle(UploadNewDocumentVersionCommand command) {
         RecordDocument document = recordDocumentRepository.findById(command.documentId())
@@ -409,6 +427,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return Optional.of(persistedNewVersion);
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(TransitionDocumentStateCommand command) {
         RecordDocument document = recordDocumentRepository.findById(command.documentId())
@@ -475,6 +494,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return Optional.of(saved);
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<RecordRelationship> handle(CreateRecordRelationshipCommand command) {
         RecordDocument sourceDoc = recordDocumentRepository.findById(command.sourceDocumentId())
@@ -521,6 +541,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return Optional.of(saved);
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<DocumentVersion> handle(ToggleDocumentLegalHoldCommand command) {
         RecordDocument document = recordDocumentRepository.findById(command.documentId())
@@ -566,6 +587,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return Optional.of(targetVersion);
     }
 
+    /** {@inheritDoc} */
     @Override
     public DocumentVersion sealSignedVersionContent(
             UUID versionId,
@@ -576,6 +598,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         return sealSignedVersionContent(versionId, signedPdfBytes, signedSha256, signerUserId, true);
     }
 
+    /** {@inheritDoc} */
     @Override
     public DocumentVersion sealSignedVersionContent(
             UUID versionId,
@@ -703,6 +726,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
                 .orElse(version);
     }
 
+    /** {@inheritDoc} */
     @Override
     public DocumentVersion advanceVersionStateForSignatureSlot(
             UUID versionId,

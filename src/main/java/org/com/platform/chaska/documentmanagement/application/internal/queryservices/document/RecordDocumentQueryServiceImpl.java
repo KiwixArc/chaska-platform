@@ -31,6 +31,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+/**
+ * Read-only application query service implementing {@link RecordDocumentQueryService}.
+ * <p>
+ * Enforces Zero Trust departmental, sensitivity, and Step-Up PIN guards on every query and binary
+ * download, validates live SHA-256 integrity against MinIO WORM storage, and emits forensic
+ * {@code DOC_VIEWED}, {@code DOC_DOWNLOADED}, and {@code INTEGRITY_TAMPERING_DETECTED} audit events.
+ */
 @Service
 @Transactional(readOnly = true)
 public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryService {
@@ -43,6 +50,9 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
     private final IamExternalService iamExternalService;
     private final AuditTrailExternalService auditTrailExternalService;
 
+    /**
+     * Constructs the query service with repositories, WORM storage port, ABAC guard, and ACL services.
+     */
     public RecordDocumentQueryServiceImpl(
             RecordDocumentRepository recordDocumentRepository,
             DocumentVersionRepository documentVersionRepository,
@@ -61,6 +71,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         this.auditTrailExternalService = auditTrailExternalService;
     }
 
+    /** {@inheritDoc} */
     @Override
     public List<RecordDocument> handle(GetAllRecordDocumentsQuery query) {
         if (query.departmentId() != null) {
@@ -120,6 +131,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
                 .toList();
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(GetRecordDocumentByIdQuery query) {
         return recordDocumentRepository.findById(query.documentId())
@@ -137,6 +149,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
                 });
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(GetRecordDocumentByCodeQuery query) {
         return recordDocumentRepository.findByDocumentCode(query.documentCode())
@@ -154,6 +167,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
                 });
     }
 
+    /** {@inheritDoc} */
     @Override
     public List<DocumentVersion> handle(GetDocumentVersionsByDocumentIdQuery query) {
         RecordDocument doc = recordDocumentRepository.findById(query.documentId())
@@ -166,11 +180,13 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         return documentVersionRepository.findAllByParentDocument_DocumentIdOrderByVersionNumberAsc(doc.getDocumentId());
     }
 
+    /** {@inheritDoc} */
     @Override
     public Optional<DocumentVersion> handle(GetDocumentVersionByIdQuery query) {
         return documentVersionRepository.findById(query.versionId());
     }
 
+    /** {@inheritDoc} */
     @Override
     public List<RecordRelationship> handle(GetRecordRelationshipsByDocumentIdQuery query) {
         RecordDocument doc = recordDocumentRepository.findById(query.documentId())
@@ -186,6 +202,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         );
     }
 
+    /** {@inheritDoc} */
     @Override
     public DocumentBinaryPayload downloadVersionContent(UUID documentId, UUID versionId) {
         RecordDocument doc = recordDocumentRepository.findById(documentId)
@@ -266,6 +283,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         );
     }
 
+    /** {@inheritDoc} */
     @Override
     public StorageIntegrityReport verifyVersionStorageIntegrity(VerifyDocumentVersionIntegrityQuery query) {
         RecordDocument doc = recordDocumentRepository.findById(query.documentId())
@@ -300,11 +318,13 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         return report;
     }
 
+    /** {@inheritDoc} */
     @Override
     public StorageHealthStatus checkStorageHealth() {
         return documentStoragePort.checkStorageHealth();
     }
 
+    /** {@inheritDoc} */
     @Override
     public long countDocumentsByExpedientId(UUID expedientId) {
         return recordDocumentRepository.countByExpedient_ExpedientId(expedientId);

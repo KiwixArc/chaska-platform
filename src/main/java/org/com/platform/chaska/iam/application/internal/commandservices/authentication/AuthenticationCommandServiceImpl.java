@@ -72,6 +72,10 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
     private final AuditTrailExternalService auditTrailExternalService;
     private final JwtTokenProvider jwtTokenProvider;
 
+    /**
+     * Constructs the authentication command service with IAM repositories, BCrypt hashing service,
+     * RENIEC PKI validator, Users/AuditTrail ACL adapters, and JWT token provider.
+     */
     public AuthenticationCommandServiceImpl(
             AccountRepository accountRepository,
             AuthenticationChallengeRepository challengeRepository,
@@ -92,6 +96,14 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
         this.jwtTokenProvider = jwtTokenProvider;
     }
 
+    /**
+     * Phase 1 of Zero Trust login: validates institutional username/password and account active
+     * status, issuing a single-use {@link AuthenticationChallenge} nonce (TTL 3 minutes) bound to
+     * the verified account.
+     *
+     * @param command phase-1 credentials command
+     * @return persisted {@link AuthenticationChallenge}
+     */
     @Override
     public AuthenticationChallenge handle(IssueAuthenticationChallengeCommand command) {
         String clientIp = resolveClientIp(command.clientIpAddress());
@@ -141,6 +153,15 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
         return challengeRepository.save(challenge);
     }
 
+    /**
+     * Phase 2 of Zero Trust login: validates the issued nonce, verifies the DNIe 3.0 cryptogram,
+     * cross-checks the X.509 certificate DNI against the account and active {@link User} profile,
+     * checks real-time RENIEC OCSP/CRL status, invalidates prior hardware sessions, opens a new
+     * {@link HardwareTokenSession}, and mints a short-lived Bearer JWT.
+     *
+     * @param command phase-2 hardware proof command
+     * @return {@link AuthenticatedSession} wrapped in {@link Optional}
+     */
     @Override
     public Optional<AuthenticatedSession> handle(SignInCommand command) {
         String clientIp = resolveClientIp(command.clientIpAddress());
@@ -365,6 +386,13 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
         ));
     }
 
+    /**
+     * Issues a single-use {@link AuthenticationChallenge} nonce (TTL 2 minutes) bound to the
+     * currently authenticated {@link Account} for DNIe 3.0 hardware re-authentication.
+     *
+     * @param command hardware re-authentication challenge command
+     * @return persisted {@link AuthenticationChallenge}
+     */
     @Override
     public AuthenticationChallenge handle(IssueHardwareReauthChallengeCommand command) {
         String clientIp = resolveClientIp(command.clientIpAddress());
@@ -380,6 +408,14 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
         return challengeRepository.save(challenge);
     }
 
+    /**
+     * Verifies a reinserted DNIe 3.0 smart card proof for an active session: validates ownership of
+     * the {@link HardwareTokenSession}, nonce validity, mathematical cryptogram, same-DNI identity
+     * match, and RENIEC OCSP/CRL status, then refreshes the hardware session heartbeat.
+     *
+     * @param command hardware re-authentication verification command
+     * @return {@link HardwareReauthVerification} result
+     */
     @Override
     public HardwareReauthVerification handle(VerifyHardwareReauthCommand command) {
         String clientIp = resolveClientIp(command.clientIpAddress());

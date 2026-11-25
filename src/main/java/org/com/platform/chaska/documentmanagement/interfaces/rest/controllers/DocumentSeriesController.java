@@ -30,6 +30,13 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
+/**
+ * REST controller exposing read-only queries over the institutional {@link DocumentSeries}
+ * archival classification taxonomy (ISO 15489-1).
+ * <p>
+ * All endpoints enforce authenticated Zero Trust access and filter results according to the
+ * caller's authorized organizational department scope via {@link DocumentAccessGuard}.
+ */
 @RestController
 @RequestMapping(value = "/api/v1/document-series", produces = MediaType.APPLICATION_JSON_VALUE)
 @Tag(name = "Document Series", description = "Fixed institutional archival classification taxonomy and retention schedules (ISO 15489-1)")
@@ -39,6 +46,13 @@ public class DocumentSeriesController {
     private final ExpedientQueryService expedientQueryService;
     private final DocumentAccessGuard documentAccessGuard;
 
+    /**
+     * Constructs the controller with its required archival query and access-guard collaborators.
+     *
+     * @param documentSeriesQueryService query service for {@link DocumentSeries} projections
+     * @param expedientQueryService      query service used to count expedients per series
+     * @param documentAccessGuard        Zero Trust departmental scope evaluator
+     */
     public DocumentSeriesController(
             DocumentSeriesQueryService documentSeriesQueryService,
             ExpedientQueryService expedientQueryService,
@@ -49,6 +63,16 @@ public class DocumentSeriesController {
         this.documentAccessGuard = documentAccessGuard;
     }
 
+    /**
+     * Lists archival document series visible to the authenticated caller, optionally filtered by
+     * a specific department and expanded across its subordinate department hierarchy.
+     *
+     * @param departmentId          optional department identifier to filter series; when provided,
+     *                              caller authorization for that department is strictly enforced
+     * @param includeSubDepartments when {@code true} and {@code departmentId} is set, includes
+     *                              authorized descendant departments in the hierarchy
+     * @return {@code 200 OK} with the list of {@link DocumentSeriesResource} DTOs and expedient counts
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping
     @Operation(
@@ -105,6 +129,13 @@ public class DocumentSeriesController {
         return ResponseEntity.ok(resources);
     }
 
+    /**
+     * Retrieves a single archival {@link DocumentSeries} by its unique identifier after verifying
+     * that the caller holds departmental authorization for its owning unit.
+     *
+     * @param seriesId UUID of the target {@link DocumentSeries}
+     * @return {@code 200 OK} with the {@link DocumentSeriesResource} representation
+     */
     @PreAuthorize("isAuthenticated()")
     @GetMapping("/{seriesId}")
     @Operation(
