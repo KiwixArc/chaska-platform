@@ -7,18 +7,23 @@ import org.com.platform.chaska.iam.application.internal.outboundservices.acl.Use
 import org.com.platform.chaska.iam.application.internal.outboundservices.hashing.HashingService;
 import org.com.platform.chaska.iam.domain.model.aggregates.Account;
 import org.com.platform.chaska.iam.domain.model.aggregates.BusinessProfile;
+import org.com.platform.chaska.iam.domain.model.aggregates.DataPrivacyConsent;
 import org.com.platform.chaska.iam.domain.model.commands.CompleteAccountOnboardingCommand;
 import org.com.platform.chaska.iam.domain.model.commands.CreateAccountCommand;
 import org.com.platform.chaska.iam.domain.model.commands.CreateAccountOnboardingInvitationCommand;
+import org.com.platform.chaska.iam.domain.model.commands.GrantConsentCommand;
 import org.com.platform.chaska.iam.domain.model.commands.UpdateAccountBusinessProfileCommand;
 import org.com.platform.chaska.iam.domain.model.commands.UpdateAccountStatusCommand;
 import org.com.platform.chaska.iam.domain.model.entities.AccountOnboardingInvitation;
+import org.com.platform.chaska.iam.domain.model.valueobjects.ConsentType;
 import org.com.platform.chaska.iam.domain.repositories.AccountOnboardingInvitationRepository;
 import org.com.platform.chaska.iam.domain.repositories.AccountRepository;
 import org.com.platform.chaska.iam.domain.repositories.BusinessProfileRepository;
+import org.com.platform.chaska.iam.domain.repositories.DataPrivacyConsentRepository;
 import org.com.platform.chaska.iam.domain.services.AccountCommandService;
 import org.com.platform.chaska.shared.application.exceptions.ResourceConflictException;
 import org.com.platform.chaska.shared.application.exceptions.ResourceNotFoundException;
+import org.com.platform.chaska.shared.application.exceptions.ValidationException;
 import org.com.platform.chaska.users.domain.model.aggregates.User;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -46,6 +51,9 @@ public class AccountCommandServiceImpl implements AccountCommandService {
     private final UsersExternalService usersExternalService;
     private final AuditTrailExternalService auditTrailExternalService;
     private final AccountOnboardingInvitationRepository onboardingInvitationRepository;
+
+    @Autowired(required = false)
+    private DataPrivacyConsentRepository dataPrivacyConsentRepository;
 
     /**
      * Convenience constructor for legacy/unit tests without audit or onboarding repositories.
@@ -195,6 +203,12 @@ public class AccountCommandServiceImpl implements AccountCommandService {
      */
     @Override
     public Optional<Account> handle(CompleteAccountOnboardingCommand command) {
+        if (!command.acceptedDataPrivacyConsent()) {
+            throw new ValidationException(
+                    "Mandatory Law 29733 data privacy & ARCO consent was not accepted during onboarding",
+                    "Debe otorgar obligatoriamente su consentimiento de protección de datos personales y derechos ARCO (Ley N.º 29733) para activar su cuenta."
+            );
+        }
         if (onboardingInvitationRepository == null) {
             throw new IllegalStateException("AccountOnboardingInvitationRepository is not configured");
         }
@@ -232,6 +246,39 @@ public class AccountCommandServiceImpl implements AccountCommandService {
 
         invitation.markConsumed(savedAccount.getAccountId());
         onboardingInvitationRepository.save(invitation);
+
+        String clientIp = ForensicRequestContextResolver.resolveClientIp(command.clientIpAddress());
+        String consentVersion = (command.consentVersion() != null && !command.consentVersion().isBlank())
+                ? command.consentVersion().trim()
+                : "LEY-29733-ARCO-v1.0";
+        User linkedUser = usersExternalService.fetchUserByAccountId(savedAccount.getAccountId()).orElse(null);
+        if (linkedUser != null && dataPrivacyConsentRepository != null) {
+            dataPrivacyConsentRepository.save(DataPrivacyConsent.constructEntityFromCommand(
+                    new GrantConsentCommand(linkedUser.getUserId(), ConsentType.DATA_PROCESSING_NGO, clientIp),
+                    linkedUser
+            ));
+            dataPrivacyConsentRepository.save(DataPrivacyConsent.constructEntityFromCommand(
+                    new GrantConsentCommand(linkedUser.getUserId(), ConsentType.ARCO_RIGHTS_ACKNOWLEDGMENT, clientIp),
+                    linkedUser
+            ));
+        }
+        if (auditTrailExternalService != null) {
+            String targetId = linkedUser != null && linkedUser.getUserId() != null
+                    ? linkedUser.getUserId().toString()
+                    : String.valueOf(savedAccount.getAccountId());
+            auditTrailExternalService.enqueueIamEvent(
+                    savedAccount.getAccountId(),
+                    clientIp,
+                    "DATA_PRIVACY_CONSENT_GRANTED",
+                    String.format("Granted mandatory Law 29733 data privacy and ARCO consent (%s) during onboarding for user '%s'",
+                            consentVersion, savedAccount.getUsername()),
+                    ResourceType.DATA_CONSENT,
+                    targetId,
+                    null,
+                    String.format("consentTypes=[DATA_PROCESSING_NGO,ARCO_RIGHTS_ACKNOWLEDGMENT], version=%s, ip=%s",
+                            consentVersion, clientIp)
+            );
+        }
 
         return Optional.of(savedAccount);
     }

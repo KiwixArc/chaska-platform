@@ -21,6 +21,11 @@ import org.com.platform.chaska.shared.domain.exceptions.AccessPolicyDeniedExcept
 import org.com.platform.chaska.shared.domain.exceptions.DocumentAlreadySignedException;
 import org.com.platform.chaska.shared.domain.exceptions.InvalidEntityStateException;
 import org.com.platform.chaska.shared.domain.exceptions.ZeroTrustAuthenticationException;
+import org.com.platform.chaska.shared.domain.model.valueobjects.SignedIntentEnvelope;
+import org.com.platform.chaska.shared.domain.model.valueobjects.SigningIntentPayload;
+import org.com.platform.chaska.shared.infrastructure.pki.PkiRevocationValidator;
+import org.com.platform.chaska.shared.infrastructure.pki.RevocationEvidence;
+import org.com.platform.chaska.shared.infrastructure.security.SigningIntentService;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.acl.AuditTrailExternalService;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.acl.DocumentManagementExternalService;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.acl.IamExternalService;
@@ -50,6 +55,8 @@ import org.com.platform.chaska.signatureengine.domain.services.CertificateValidi
 import org.com.platform.chaska.signatureengine.domain.services.SignatureSlotCommandService;
 import org.com.platform.chaska.signatureengine.domain.services.TimeStampingService;
 import org.com.platform.chaska.users.domain.model.aggregates.User;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -62,6 +69,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
@@ -111,6 +119,15 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
     private final CertificateValidityService certificateValidityService;
     private final TimeStampingService timeStampingService;
     private final ConcurrentMap<String, PreparedPadesSignature> preparedSignatures = new ConcurrentHashMap<>();
+
+    @Value("${security.signature.strict-prepared-session:false}")
+    private boolean strictPreparedSession = false;
+
+    @Autowired(required = false)
+    private SigningIntentService signingIntentService;
+
+    @Autowired(required = false)
+    private PkiRevocationValidator pkiRevocationValidator;
 
     /**
      * Constructs the signature engine command service with repositories, cross-context ACLs,
@@ -371,6 +388,15 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
      */
     @Override
     public PreparedSignatureDigestReport prepareSignatureDigest(UUID documentVersionId, UUID requestedSlotId) {
+        return prepareSignatureDigest(documentVersionId, requestedSlotId, null);
+    }
+
+    @Override
+    public PreparedSignatureDigestReport prepareSignatureDigest(
+            UUID documentVersionId,
+            UUID requestedSlotId,
+            String signerCertificatePem
+    ) {
         Objects.requireNonNull(documentVersionId, "documentVersionId must not be null");
         evictExpiredPreparedSignatures();
 
@@ -411,6 +437,11 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         User callerUser = resolveCallerUser(callerProfile);
         String callerDni = callerAccount.getDocumentNumber();
 
+        X509Certificate signerCertificate = null;
+        if (signerCertificatePem != null && !signerCertificatePem.isBlank()) {
+            signerCertificate = parseAndValidateX509Certificate(signerCertificatePem, callerDni);
+        }
+
         DocumentVersion version = documentManagementExternalService
                 .fetchDocumentVersionById(documentVersionId)
                 .orElseThrow(() -> ResourceNotFoundException.forEntity(
@@ -437,6 +468,10 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
                 callerDni
         );
 
+        String certSerial = (signerCertificate != null && signerCertificate.getSerialNumber() != null)
+                ? signerCertificate.getSerialNumber().toString(16).toUpperCase()
+                : "DNIe-3.0";
+
         PdfStampRequest stampRequest = new PdfStampRequest(
                 currentPdfBytes,
                 targetSlot.getPageNumber(),
@@ -447,16 +482,15 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
                 targetSlot.getSignatureRole(),
                 callerUser.getFullName(),
                 callerDni,
-                "DNIe-3.0",
+                certSerial,
                 storedBinaryHash,
                 LocalDateTime.now(),
                 "RFC3161/Chasca"
         );
 
-        PreparedPadesSignature prepared = pdfSignatureStampRendererPort.prepareEmbeddedPadesSignature(
-                stampRequest,
-                targetSlot.getSlotId()
-        );
+        PreparedPadesSignature prepared = signerCertificate != null
+                ? pdfSignatureStampRendererPort.prepareEmbeddedPadesSignature(stampRequest, targetSlot.getSlotId(), signerCertificate)
+                : pdfSignatureStampRendererPort.prepareEmbeddedPadesSignature(stampRequest, targetSlot.getSlotId());
         String normalizedPreparedHash = prepared.byteRangeSha256().toLowerCase(Locale.ROOT);
         PreparedPadesSignature previous = preparedSignatures.put(
                 documentVersionId + ":" + normalizedPreparedHash,
@@ -466,12 +500,31 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
             previous.closeQuietly();
         }
 
+        SignedIntentEnvelope signingIntent = null;
+        if (signingIntentService != null) {
+            String docTitle = (version.getParentDocument() != null && version.getParentDocument().getDocumentMetadata() != null
+                    && version.getParentDocument().getDocumentMetadata().getTitle() != null)
+                    ? version.getParentDocument().getDocumentMetadata().getTitle()
+                    : snapshot.documentCode();
+            signingIntent = signingIntentService.signIntent(new SigningIntentPayload(
+                    UUID.randomUUID(),
+                    "SIGN_DOCUMENT_DIGEST",
+                    targetSlot.getSlotId(),
+                    normalizedPreparedHash,
+                    docTitle,
+                    targetSlot.getSignatureRole() != null ? targetSlot.getSignatureRole().name() : "APPROVER",
+                    callerDni,
+                    prepared.expiresAt().toString()
+            ));
+        }
+
         return new PreparedSignatureDigestReport(
                 documentVersionId,
                 targetSlot.getSlotId(),
                 normalizedPreparedHash,
                 storedBinaryHash,
-                "adbe.pkcs7.detached"
+                prepared.subFilter(),
+                signingIntent
         );
     }
 
@@ -505,6 +558,12 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
                 throw new ResourceConflictException(
                         "Prepared PAdES session expired for version " + command.documentVersionId(),
                         "La preparación de firma PAdES ha expirado. Intente firmar nuevamente."
+                );
+            }
+            if (strictPreparedSession && preparedSession == null) {
+                throw new ResourceConflictException(
+                        "Strict prepared PAdES session is required before registering a digital signature for version " + command.documentVersionId(),
+                        "Se requiere preparar la sesión de firma PAdES (/signatures/prepare) antes de registrar la firma digital."
                 );
             }
             if (preparedSession == null && !submittedHash.equals(expectedHash)) {
@@ -554,7 +613,31 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
 
             X509Certificate certificate = parseAndValidateX509Certificate(command.clientCertificatePem(), submittedDni);
 
-            if (!verifyCryptographicSignature(certificate.getPublicKey(), submittedHash, command.signatureValue(), currentPdfBytes)) {
+            if (preparedSession != null && preparedSession.signerCertificateSha256() != null) {
+                String submittedCertSha256;
+                try {
+                    submittedCertSha256 = sha256Hex(certificate.getEncoded());
+                } catch (java.security.cert.CertificateEncodingException ex) {
+                    throw new ValidationException(
+                            "Failed to encode submitted X.509 certificate: " + ex.getMessage(),
+                            "El certificado X.509 presentado no tiene una codificación DER válida."
+                    );
+                }
+                if (!preparedSession.signerCertificateSha256().equalsIgnoreCase(submittedCertSha256)) {
+                    throw new ValidationException(
+                            "Submitted X.509 certificate does not match the certificate used during /signatures/prepare",
+                            "El certificado X.509 presentado no coincide con el certificado utilizado al preparar la firma PAdES."
+                    );
+                }
+            }
+
+            if (!verifyCryptographicSignature(
+                    certificate.getPublicKey(),
+                    submittedHash,
+                    command.signatureValue(),
+                    currentPdfBytes,
+                    preparedSession
+            )) {
                 throw new ValidationException(
                         "Cryptographic signature verification failed against submitted X.509 public key and document SHA-256",
                         "La firma criptográfica proporcionada no es válida para el certificado X.509 y el hash del documento."
@@ -615,11 +698,17 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
 
             final PdfStampResult stampResult;
             if (preparedSession != null) {
-                byte[] cmsBytes = pdfSignatureStampRendererPort.buildCmsSignedData(certificate, rawSignatureBytes, tsaTokenBytes);
-                byte[] finalPdfBytes = preparedSession.completeWithCmsSignature(cmsBytes);
-                stampResult = new PdfStampResult(finalPdfBytes, sha256Hex(finalPdfBytes));
+                byte[] cmsBytes = pdfSignatureStampRendererPort.buildCmsSignedData(
+                        certificate,
+                        rawSignatureBytes,
+                        tsaTokenBytes,
+                        preparedSession.signedAttrsDer()
+                );
+                byte[] signedPdfBytes = preparedSession.completeWithCmsSignature(cmsBytes);
+                byte[] ltPdfBytes = attachDssValidationInformation(signedPdfBytes, certificate);
+                stampResult = new PdfStampResult(ltPdfBytes, sha256Hex(ltPdfBytes));
             } else {
-                stampResult = pdfSignatureStampRendererPort.embedCompletePadesSignature(
+                PdfStampResult embeddedResult = pdfSignatureStampRendererPort.embedCompletePadesSignature(
                         new PdfStampRequest(
                                 currentPdfBytes,
                                 targetSlot.getPageNumber(),
@@ -639,6 +728,8 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
                         rawSignatureBytes,
                         tsaTokenBytes
                 );
+                byte[] ltPdfBytes = attachDssValidationInformation(embeddedResult.stampedPdfBytes(), certificate);
+                stampResult = new PdfStampResult(ltPdfBytes, sha256Hex(ltPdfBytes));
             }
 
             documentManagementExternalService.sealSignedDocumentVersion(
@@ -935,6 +1026,14 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
             );
         }
 
+        boolean[] keyUsage = cert.getKeyUsage();
+        if (keyUsage != null && (keyUsage.length <= 1 || !keyUsage[1])) {
+            throw new ValidationException(
+                    "X.509 certificate lacks required nonRepudiation KeyUsage bit for digital signature",
+                    "El certificado digital presentado no posee el atributo KeyUsage de no repudio (nonRepudiation) requerido para firmar."
+            );
+        }
+
         CertificateValidityReport report = certificateValidityService.evaluateCertificatePem(certificatePem);
         if (!report.datesValid() || report.status() == CertificateValidityStatus.EXPIRED) {
             throw new ZeroTrustAuthenticationException(
@@ -946,6 +1045,13 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
             throw new ZeroTrustAuthenticationException(
                     "Submitted X.509 certificate has been revoked",
                     "El certificado digital del DNIe 3.0 ha sido revocado y no puede utilizarse para firmar."
+            );
+        }
+        if (report.status() == CertificateValidityStatus.UNVERIFIABLE
+                && "REVOCATION_UNREACHABLE_FAIL_CLOSED".equals(report.revocationStatus())) {
+            throw new ZeroTrustAuthenticationException(
+                    "Submitted X.509 certificate revocation status could not be verified under fail-closed policy",
+                    "No se pudo verificar en línea el estado de revocación OCSP/CRL del certificado digital (política fail-closed)."
             );
         }
 
@@ -1018,17 +1124,46 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         return Optional.empty();
     }
 
+    private byte[] attachDssValidationInformation(byte[] signedPdfBytes, X509Certificate certificate) {
+        try {
+            List<X509Certificate> chainCerts = pdfSignatureStampRendererPort.resolveCertificateChain(certificate);
+            List<byte[]> ocsps = new ArrayList<>();
+            List<byte[]> crls = new ArrayList<>();
+            if (pkiRevocationValidator != null) {
+                RevocationEvidence rev = pkiRevocationValidator.validateRevocation(certificate, chainCerts);
+                if (rev.ocspResponseBytes() != null && rev.ocspResponseBytes().length > 0) {
+                    ocsps.add(rev.ocspResponseBytes());
+                }
+                if (rev.crlBytes() != null && rev.crlBytes().length > 0) {
+                    crls.add(rev.crlBytes());
+                }
+            }
+            return pdfSignatureStampRendererPort.embedDssValidationInformation(signedPdfBytes, chainCerts, ocsps, crls);
+        } catch (Exception ex) {
+            log.warn("[SignatureSlotCommandService] Non-fatal failure embedding /DSS validation data: {}", ex.getMessage());
+            return signedPdfBytes;
+        }
+    }
+
     private boolean verifyCryptographicSignature(
             PublicKey publicKey,
             String sha256Hex,
             String signatureBase64,
-            byte[] rawPdfBytes
+            byte[] rawPdfBytes,
+            PreparedPadesSignature preparedSession
     ) {
         try {
             byte[] signatureBytes = Base64.getDecoder().decode(signatureBase64.trim());
             byte[] rawHashBytes = HexFormat.of().parseHex(sha256Hex.trim().toLowerCase());
+            byte[] signedAttrsDer = preparedSession != null ? preparedSession.signedAttrsDer() : null;
 
             if ("EC".equalsIgnoreCase(publicKey.getAlgorithm())) {
+                if (signedAttrsDer != null && verifyWithAlgorithm(publicKey, "SHA256withECDSA", signedAttrsDer, signatureBytes)) {
+                    return true;
+                }
+                if (strictPreparedSession) {
+                    return verifyWithAlgorithm(publicKey, "NONEwithECDSA", rawHashBytes, signatureBytes);
+                }
                 return verifyWithAlgorithm(publicKey, "SHA256withECDSA", rawPdfBytes, signatureBytes)
                         || verifyWithAlgorithm(publicKey, "SHA256withECDSA", sha256Hex.trim().getBytes(StandardCharsets.UTF_8), signatureBytes);
             }
@@ -1041,7 +1176,15 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
                 return true;
             }
 
-            // 2. Fallback: standard SHA256withRSA over raw 32-byte digest, PDF binary, or UTF-8 hex hash string
+            if (signedAttrsDer != null && verifyWithAlgorithm(publicKey, "SHA256withRSA", signedAttrsDer, signatureBytes)) {
+                return true;
+            }
+
+            if (strictPreparedSession) {
+                return false;
+            }
+
+            // 2. Legacy/test fallbacks when strictPreparedSession=false
             if (verifyWithAlgorithm(publicKey, "SHA256withRSA", rawHashBytes, signatureBytes)) {
                 return true;
             }

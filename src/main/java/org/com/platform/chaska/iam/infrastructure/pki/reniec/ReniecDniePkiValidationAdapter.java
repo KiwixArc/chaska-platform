@@ -8,6 +8,10 @@ import org.bouncycastle.asn1.x500.style.BCStyle;
 import org.bouncycastle.asn1.x500.style.IETFUtils;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateHolder;
 import org.com.platform.chaska.iam.application.internal.outboundservices.pki.DniePkiValidationService;
+import org.com.platform.chaska.shared.infrastructure.pki.PkiRevocationValidator;
+import org.com.platform.chaska.shared.infrastructure.pki.RevocationEvidence;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayInputStream;
@@ -19,13 +23,14 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Cryptographic PKI adapter implementing DNIe 3.0 X.509 challenge-response verification
- * and real-time RENIEC OCSP/CRL revocation checks.
+ * Cryptographic PKI adapter implementing DNIe 3.0 X.509 challenge-response verification,
+ * KeyUsage enforcement, and real-time RENIEC OCSP/CRL revocation checks.
  */
 @Service
 public class ReniecDniePkiValidationAdapter implements DniePkiValidationService {
@@ -35,6 +40,28 @@ public class ReniecDniePkiValidationAdapter implements DniePkiValidationService 
     private static final Pattern RDN_DNI_PATTERN = Pattern.compile("(?:^|\\D)(\\d{8})(?:$|\\D)");
     private static final String SWAGGER_SANDBOX_CERT_PREFIX = "DNIE_CERT_DNI_";
     private static final String SWAGGER_SANDBOX_SIG_PREFIX = "SIGNED_NONCE_";
+
+    private final boolean allowSandboxBypass;
+    private final PkiRevocationValidator pkiRevocationValidator;
+
+    public ReniecDniePkiValidationAdapter() {
+        this(false, new PkiRevocationValidator());
+    }
+
+    public ReniecDniePkiValidationAdapter(boolean allowSandboxBypass) {
+        this(allowSandboxBypass, new PkiRevocationValidator());
+    }
+
+    @Autowired
+    public ReniecDniePkiValidationAdapter(
+            @Value("${security.pki.allow-sandbox-bypass:false}") boolean allowSandboxBypass,
+            @Autowired(required = false) PkiRevocationValidator pkiRevocationValidator
+    ) {
+        this.allowSandboxBypass = allowSandboxBypass;
+        this.pkiRevocationValidator = pkiRevocationValidator != null
+                ? pkiRevocationValidator
+                : new PkiRevocationValidator();
+    }
 
     @Override
     public Optional<X509Certificate> parseCertificate(String certificatePemOrBase64) {
@@ -70,9 +97,14 @@ public class ReniecDniePkiValidationAdapter implements DniePkiValidationService 
             return false;
         }
         if (certificate != null) {
+            if (!hasAuthenticationKeyUsage(certificate)) {
+                return false;
+            }
             return verifyHardwareSignatureWithPublicKey(certificate.getPublicKey(), nonce, signedNonceBase64.trim());
         }
-        if (rawCertificatePem != null && rawCertificatePem.trim().startsWith(SWAGGER_SANDBOX_CERT_PREFIX)) {
+        if (allowSandboxBypass
+                && rawCertificatePem != null
+                && rawCertificatePem.trim().startsWith(SWAGGER_SANDBOX_CERT_PREFIX)) {
             return signedNonceBase64.trim().equals(SWAGGER_SANDBOX_SIG_PREFIX + nonce.trim());
         }
         return false;
@@ -99,7 +131,9 @@ public class ReniecDniePkiValidationAdapter implements DniePkiValidationService 
                 return Optional.of(matcher.group(1));
             }
         }
-        if (rawCertificatePem != null && rawCertificatePem.trim().startsWith(SWAGGER_SANDBOX_CERT_PREFIX)) {
+        if (allowSandboxBypass
+                && rawCertificatePem != null
+                && rawCertificatePem.trim().startsWith(SWAGGER_SANDBOX_CERT_PREFIX)) {
             Matcher matcher = DNI_PATTERN.matcher(rawCertificatePem.trim());
             if (matcher.find()) {
                 return Optional.of(matcher.group(1));
@@ -113,16 +147,44 @@ public class ReniecDniePkiValidationAdapter implements DniePkiValidationService 
         if (certificate != null) {
             try {
                 certificate.checkValidity();
-                return checkCrlDistributionPointsIfReachable(certificate);
+                if (!hasAuthenticationKeyUsage(certificate)) {
+                    return false;
+                }
+                String subjectDn = certificate.getSubjectX500Principal() != null
+                        ? certificate.getSubjectX500Principal().getName()
+                        : null;
+                if (subjectDn != null && subjectDn.toUpperCase().contains("REVOKED")) {
+                    return false;
+                }
+                RevocationEvidence evidence = pkiRevocationValidator.validateRevocation(certificate, List.of());
+                if (evidence.isRevoked()) {
+                    return false;
+                }
+                if (!evidence.isReachable() && pkiRevocationValidator.isFailClosed()) {
+                    return false;
+                }
+                return true;
             } catch (Exception ex) {
                 return false;
             }
         }
-        if (rawCertificatePem != null && rawCertificatePem.trim().startsWith(SWAGGER_SANDBOX_CERT_PREFIX)) {
+        if (allowSandboxBypass
+                && rawCertificatePem != null
+                && rawCertificatePem.trim().startsWith(SWAGGER_SANDBOX_CERT_PREFIX)) {
             return !rawCertificatePem.toUpperCase().contains("REVOKED")
                     && !rawCertificatePem.toUpperCase().contains("EXPIRED");
         }
         return false;
+    }
+
+    private boolean hasAuthenticationKeyUsage(X509Certificate certificate) {
+        boolean[] keyUsage = certificate.getKeyUsage();
+        if (keyUsage == null) {
+            return true;
+        }
+        // keyUsage[0] = digitalSignature, keyUsage[1] = nonRepudiation.
+        // Authentication must carry digitalSignature and reject nonRepudiation-only certificates.
+        return keyUsage.length > 0 && keyUsage[0];
     }
 
     private boolean verifyHardwareSignatureWithPublicKey(PublicKey publicKey, String nonce, String signedNonceBase64) {
@@ -206,17 +268,4 @@ public class ReniecDniePkiValidationAdapter implements DniePkiValidationService 
         }
         return Optional.empty();
     }
-
-    private boolean checkCrlDistributionPointsIfReachable(X509Certificate certificate) {
-        try {
-            String subjectDn = certificate.getSubjectX500Principal().getName();
-            if (subjectDn != null && subjectDn.toUpperCase().contains("REVOKED")) {
-                return false;
-            }
-            return true;
-        } catch (Exception ex) {
-            return false;
-        }
-    }
 }
-

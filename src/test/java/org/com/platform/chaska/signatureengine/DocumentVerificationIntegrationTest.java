@@ -7,6 +7,8 @@ import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
+import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.iam.domain.model.aggregates.Account;
 import org.com.platform.chaska.iam.domain.model.aggregates.BusinessProfile;
 import org.com.platform.chaska.iam.domain.model.entities.Role;
@@ -36,9 +38,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -62,6 +66,12 @@ class DocumentVerificationIntegrationTest {
 
     @Autowired
     private UserQueryService userQueryService;
+
+    @Autowired
+    private ImmutableAuditLogRepository immutableAuditLogRepository;
+
+    @Autowired
+    private AuditQueueProducer auditQueueProducer;
 
     @Test
     @DisplayName("Should evaluate viewer-summary, signature-status, and 3-layer integrity-comparison for an uploaded PDF with [[SIG:APPROVER:DNI]]")
@@ -128,7 +138,58 @@ class DocumentVerificationIntegrationTest {
                 .andExpect(jsonPath("$.documentValidity.status").value("VALID"))
                 .andExpect(jsonPath("$.tsaStatus.status").value("DISABLED"))
                 .andExpect(jsonPath("$.integrityComparison.overallVerdict").value("WITH_OBSERVATIONS"))
-                .andExpect(jsonPath("$.integrityComparison.storageVsVersionLayer.status").value("INTACT"));
+                .andExpect(jsonPath("$.integrityComparison.storageVsVersionLayer.status").value("INTACT"))
+                .andExpect(jsonPath("$.embeddedSignatures").isArray())
+                .andExpect(jsonPath("$.embeddedSignatures").isEmpty())
+                .andExpect(jsonPath("$.visualForgeryWarnings").isArray())
+                .andExpect(jsonPath("$.visualForgeryWarnings").isEmpty());
+
+        // 2b. Prepare signature must include Ed25519 signingIntent envelope
+        mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.signingIntent.algorithm").value("Ed25519"))
+                .andExpect(jsonPath("$.signingIntent.keyId").value("chasca-backend-intent-v1"))
+                .andExpect(jsonPath("$.signingIntent.payloadBase64Url").isNotEmpty())
+                .andExpect(jsonPath("$.signingIntent.signatureBase64Url").isNotEmpty());
+
+        // 2c. Non-auditor authorized user (assistantJwt lacks audit:read) can inspect document-scoped audit-trail
+        auditQueueProducer.flush();
+        MvcResult auditTrailRes = mockMvc.perform(get("/api/v1/documents/" + documentId + "/audit-trail?limit=200")
+                        .header("Authorization", "Bearer " + assistantJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isArray())
+                .andExpect(jsonPath("$[0].logId").isNumber())
+                .andExpect(jsonPath("$[0].timestamp").isNotEmpty())
+                .andExpect(jsonPath("$[0].eventTypeCode").isNotEmpty())
+                .andExpect(jsonPath("$[0].eventTypeName").isNotEmpty())
+                .andExpect(jsonPath("$[0].category").isNotEmpty())
+                .andExpect(jsonPath("$[0].severity").isNotEmpty())
+                .andExpect(jsonPath("$[0].actorDisplayName").isNotEmpty())
+                .andExpect(jsonPath("$[0].rowSignature").isNotEmpty())
+                .andExpect(jsonPath("$[0].previousRowSignature").isNotEmpty())
+                .andExpect(jsonPath("$[0].chainVerified").value(true))
+                .andReturn();
+        assertThat(auditTrailRes.getResponse().getContentAsString()).contains("DOC_CREATED");
+
+        // 2d. User from a different department (rodrigo.caceres or synthetic dept 999) gets 403 Forbidden
+        String foreignDeptJwt = jwtTokenProvider.generateToken(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "foreign.dept.user",
+                "88776655",
+                999,
+                "Foreign Dept Analyst",
+                Set.of(RoleType.CREATOR),
+                Set.of(SystemPermission.DOCUMENTS_CREATE),
+                UUID.randomUUID(),
+                "127.0.0.1"
+        );
+        mockMvc.perform(get("/api/v1/documents/" + documentId + "/audit-trail")
+                        .header("Authorization", "Bearer " + foreignDeptJwt))
+                .andExpect(status().isForbidden());
 
         // 3. Dedicated signature-status endpoint
         mockMvc.perform(get("/api/v1/document-versions/" + versionId + "/signature-status")
@@ -144,6 +205,57 @@ class DocumentVerificationIntegrationTest {
                 .andExpect(jsonPath("$.storageVsVersionLayer.layerName").value("STORAGE_VS_VERSION"))
                 .andExpect(jsonPath("$.versionVsSignatureLayer.layerName").value("VERSION_VS_SIGNATURE"))
                 .andExpect(jsonPath("$.auditTrailHmacLayer.layerName").value("AUDIT_TRAIL_HMAC"));
+    }
+
+    @Test
+    @DisplayName("Should detect forged visual stamp on PDF upload (PDF_FORGERY_WARNING_DETECTED) and enforce 428 Step-Up on RESTRICTED audit-trail")
+    void shouldRecordPdfForgeryWarningOnUploadAndEnforceStepUpOnRestrictedAuditTrail() throws Exception {
+        Account carlosAccount = accountRepository.findByDocumentNumber(IamTestUserSeeder.DEFAULT_TEST_DNI).orElseThrow();
+        User carlosUser = userQueryService.handle(new GetUserByAccountIdQuery(carlosAccount.getAccountId())).orElseThrow();
+        String hrManagerJwt = issueJwtForAccount(carlosAccount, carlosUser);
+
+        MvcResult expResult = mockMvc.perform(get("/api/v1/expedients")
+                        .header("Authorization", "Bearer " + hrManagerJwt))
+                .andExpect(status().isOk())
+                .andReturn();
+        String hrExpedientId = objectMapper.readTree(expResult.getResponse().getContentAsString())
+                .get(0).get("expedientId").asText();
+
+        // Upload RESTRICTED PDF containing an unsigned fake visual stamp (A3)
+        byte[] forgedPdfBytes = createPdfWithAnchor("FIRMA DIGITAL VERIFICADA - DNI: 12345678 - Validado");
+        MockMultipartFile filePart = new MockMultipartFile("file", "forged-upload.pdf", MediaType.APPLICATION_PDF_VALUE, forgedPdfBytes);
+
+        MvcResult uploadResult = mockMvc.perform(multipart("/api/v1/documents")
+                        .file(filePart)
+                        .param("expedientId", hrExpedientId)
+                        .param("title", "Documento Con Sello Apocrifo")
+                        .param("confidentiality", "RESTRICTED")
+                        .header("Authorization", "Bearer " + hrManagerJwt))
+                .andExpect(status().isCreated())
+                .andReturn();
+        JsonNode docNode = objectMapper.readTree(uploadResult.getResponse().getContentAsString());
+        String documentId = docNode.get("documentId").asText();
+        String versionId = docNode.get("latestVersionId").asText();
+
+        auditQueueProducer.flush();
+        assertThat(immutableAuditLogRepository.findByResourceIdOrderByEventTimestampDesc(documentId))
+                .anyMatch(entry -> "PDF_FORGERY_WARNING_DETECTED".equals(entry.getEventTypeCode()));
+
+        mockMvc.perform(get("/api/v1/document-versions/" + versionId + "/viewer-summary")
+                        .header("Authorization", "Bearer " + hrManagerJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.visualForgeryWarnings[0].vectorCode").value("A3_UNSIGNED_VISUAL_FORGERY"));
+
+        // RESTRICTED document audit-trail requires Step-Up PIN header -> 428 without header, 200 with header
+        mockMvc.perform(get("/api/v1/documents/" + documentId + "/audit-trail")
+                        .header("Authorization", "Bearer " + hrManagerJwt))
+                .andExpect(status().is(428));
+
+        mockMvc.perform(get("/api/v1/documents/" + documentId + "/audit-trail")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .header("X-Step-Up-Pin-Verified", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].chainVerified").value(true));
     }
 
     private String issueJwtForAccount(Account account, User user) {

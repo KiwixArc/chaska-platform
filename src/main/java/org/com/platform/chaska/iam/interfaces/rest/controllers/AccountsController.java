@@ -6,7 +6,9 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.com.platform.chaska.audittrail.infrastructure.context.ForensicRequestContextResolver;
 import org.com.platform.chaska.iam.application.internal.outboundservices.acl.UsersExternalService;
 import org.com.platform.chaska.iam.domain.model.aggregates.Account;
 import org.com.platform.chaska.iam.domain.model.entities.AccountOnboardingInvitation;
@@ -341,9 +343,11 @@ public class AccountsController {
     })
     public ResponseEntity<AccountResource> completeOnboardingInvitation(
             @PathVariable String token,
-            @Valid @RequestBody CompleteAccountOnboardingResource resource
+            @Valid @RequestBody CompleteAccountOnboardingResource resource,
+            HttpServletRequest httpRequest
     ) {
-        var command = AccountResourceAssembler.toCommandFromResource(token, resource);
+        String clientIp = ForensicRequestContextResolver.resolveClientIp(httpRequest);
+        var command = AccountResourceAssembler.toCommandFromResource(token, resource, clientIp);
         return accountCommandService.handle(command)
                 .map(this::toAccountResourceWithUser)
                 .map(created -> ResponseEntity.status(HttpStatus.CREATED).body(created))

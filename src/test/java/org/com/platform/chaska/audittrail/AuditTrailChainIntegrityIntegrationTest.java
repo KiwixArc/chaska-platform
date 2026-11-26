@@ -4,10 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
 import org.com.platform.chaska.audittrail.domain.model.services.IntegrityVerificationService;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditIntegrityReport;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.EventType;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
 import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
+import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
+import org.com.platform.chaska.audittrail.infrastructure.storage.inmemory.InMemoryAuditAnchorStorageAdapter;
 import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
 import org.com.platform.chaska.iam.domain.model.valueobjects.RoleType;
 import org.com.platform.chaska.iam.infrastructure.authorization.jwt.JwtTokenProvider;
@@ -58,6 +61,9 @@ class AuditTrailChainIntegrityIntegrationTest {
 
     @Autowired
     private JwtTokenProvider jwtTokenProvider;
+
+    @Autowired
+    private InMemoryAuditAnchorStorageAdapter inMemoryAuditAnchorStorageAdapter;
 
     @Value("${security.audit.hmac-secret}")
     private String auditHmacSecret;
@@ -197,5 +203,49 @@ class AuditTrailChainIntegrityIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.isTampered").value(false))
                 .andExpect(jsonPath("$.totalRecordsChecked").isNumber());
+    }
+
+    @Test
+    @DisplayName("Should publish external WORM/InMemory trust anchor and detect TAIL_TRUNCATION_OR_REPLACEMENT")
+    void shouldPublishAnchorAndDetectTailTruncationOrReplacement() {
+        inMemoryAuditAnchorStorageAdapter.clear();
+        UUID actorId = UUID.randomUUID();
+        auditTrailContextFacade.recordSecurityEvent(
+                actorId,
+                "192.168.10.20",
+                EventType.DOCUMENT_VIEWED,
+                "Created document for anchor verification",
+                ResourceType.DOCUMENT,
+                "doc-anchor-1"
+        );
+
+        AuditIntegrityReport cleanReport = integrityVerificationService.verifyCompleteAuditTrail();
+        assertThat(cleanReport.isTampered()).isFalse();
+        assertThat(inMemoryAuditAnchorStorageAdapter.loadLatestAnchor()).isPresent();
+
+        // Simulate tail truncation / chain replacement: external anchor expects more rows than DB holds
+        AuditTrustAnchor existingAnchor = inMemoryAuditAnchorStorageAdapter.loadLatestAnchor().orElseThrow();
+        long inflatedCount = existingAnchor.count() + 10L;
+        String ts = existingAnchor.timestampUtc();
+        String payload = RowSignatureEngine.buildAnchorCanonicalPayload(
+                existingAnchor.logId(),
+                inflatedCount,
+                existingAnchor.latestRowSignature(),
+                ts
+        );
+        String validSeal = new RowSignatureEngine().calculateSignature(auditHmacSecret, payload);
+        inMemoryAuditAnchorStorageAdapter.saveAnchor(new AuditTrustAnchor(
+                existingAnchor.logId(),
+                inflatedCount,
+                existingAnchor.latestRowSignature(),
+                ts,
+                validSeal,
+                null
+        ));
+
+        AuditIntegrityReport truncatedReport = integrityVerificationService.verifyCompleteAuditTrail();
+        assertThat(truncatedReport.isTampered()).isTrue();
+        assertThat(truncatedReport.diagnosticDetails())
+                .anyMatch(detail -> detail.contains("TAIL_TRUNCATION_OR_REPLACEMENT"));
     }
 }

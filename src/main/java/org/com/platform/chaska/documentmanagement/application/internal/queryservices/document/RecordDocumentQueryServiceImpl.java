@@ -1,7 +1,10 @@
 package org.com.platform.chaska.documentmanagement.application.internal.queryservices.document;
 
+import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade.DocumentTraceabilityLogEntry;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.AuditTrailExternalService;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.IamExternalService;
+import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.SignatureEngineExternalService;
+import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.UsersExternalService;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.storage.DocumentStoragePort;
 import org.com.platform.chaska.documentmanagement.application.internal.security.DocumentAccessGuard;
 import org.com.platform.chaska.documentmanagement.domain.model.aggregates.RecordDocument;
@@ -15,6 +18,7 @@ import org.com.platform.chaska.documentmanagement.domain.model.queries.GetRecord
 import org.com.platform.chaska.documentmanagement.domain.model.queries.GetRecordRelationshipsByDocumentIdQuery;
 import org.com.platform.chaska.documentmanagement.domain.model.queries.VerifyDocumentVersionIntegrityQuery;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentBinaryPayload;
+import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentTraceabilityEvent;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.StorageHealthStatus;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.StorageIntegrityReport;
 import org.com.platform.chaska.documentmanagement.domain.repositories.DocumentVersionRepository;
@@ -24,11 +28,18 @@ import org.com.platform.chaska.documentmanagement.domain.services.RecordDocument
 import org.com.platform.chaska.documentmanagement.infrastructure.storage.StorageObjectKeyBuilder;
 import org.com.platform.chaska.shared.application.exceptions.ResourceConflictException;
 import org.com.platform.chaska.shared.application.exceptions.ResourceNotFoundException;
+import org.com.platform.chaska.users.domain.model.aggregates.User;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -49,9 +60,11 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
     private final DocumentAccessGuard documentAccessGuard;
     private final IamExternalService iamExternalService;
     private final AuditTrailExternalService auditTrailExternalService;
+    private final SignatureEngineExternalService signatureEngineExternalService;
+    private final UsersExternalService usersExternalService;
 
     /**
-     * Constructs the query service with repositories, WORM storage port, ABAC guard, and ACL services.
+     * Convenience constructor preserving 7-argument unit test compatibility.
      */
     public RecordDocumentQueryServiceImpl(
             RecordDocumentRepository recordDocumentRepository,
@@ -62,6 +75,34 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
             IamExternalService iamExternalService,
             AuditTrailExternalService auditTrailExternalService
     ) {
+        this(
+                recordDocumentRepository,
+                documentVersionRepository,
+                recordRelationshipRepository,
+                documentStoragePort,
+                documentAccessGuard,
+                iamExternalService,
+                auditTrailExternalService,
+                null,
+                null
+        );
+    }
+
+    /**
+     * Primary Spring-injected constructor wiring repositories, WORM storage port, ABAC guard, and ACL services.
+     */
+    @Autowired
+    public RecordDocumentQueryServiceImpl(
+            RecordDocumentRepository recordDocumentRepository,
+            DocumentVersionRepository documentVersionRepository,
+            RecordRelationshipRepository recordRelationshipRepository,
+            DocumentStoragePort documentStoragePort,
+            DocumentAccessGuard documentAccessGuard,
+            IamExternalService iamExternalService,
+            AuditTrailExternalService auditTrailExternalService,
+            @Autowired(required = false) SignatureEngineExternalService signatureEngineExternalService,
+            @Autowired(required = false) UsersExternalService usersExternalService
+    ) {
         this.recordDocumentRepository = recordDocumentRepository;
         this.documentVersionRepository = documentVersionRepository;
         this.recordRelationshipRepository = recordRelationshipRepository;
@@ -69,6 +110,8 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         this.documentAccessGuard = documentAccessGuard;
         this.iamExternalService = iamExternalService;
         this.auditTrailExternalService = auditTrailExternalService;
+        this.signatureEngineExternalService = signatureEngineExternalService;
+        this.usersExternalService = usersExternalService;
     }
 
     /** {@inheritDoc} */
@@ -328,6 +371,85 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
     @Override
     public long countDocumentsByExpedientId(UUID expedientId) {
         return recordDocumentRepository.countByExpedient_ExpedientId(expedientId);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public List<DocumentTraceabilityEvent> getDocumentAuditTrail(UUID documentId, int limit) {
+        RecordDocument doc = recordDocumentRepository.findById(documentId)
+                .orElseThrow(() -> ResourceNotFoundException.forEntity(
+                        "RecordDocument",
+                        documentId,
+                        "el documento institucional"
+                ));
+        documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), true);
+
+        Set<UUID> versionIds = new LinkedHashSet<>();
+        if (doc.getVersions() != null) {
+            doc.getVersions().forEach(v -> {
+                if (v.getVersionId() != null) {
+                    versionIds.add(v.getVersionId());
+                }
+            });
+        }
+        documentVersionRepository.findAllByParentDocument_DocumentIdOrderByVersionNumberAsc(doc.getDocumentId())
+                .forEach(v -> {
+                    if (v.getVersionId() != null) {
+                        versionIds.add(v.getVersionId());
+                    }
+                });
+
+        Set<String> resourceIds = new LinkedHashSet<>();
+        resourceIds.add(doc.getDocumentId().toString());
+        versionIds.forEach(vid -> resourceIds.add(vid.toString()));
+
+        if (signatureEngineExternalService != null && !versionIds.isEmpty()) {
+            List<UUID> slotIds = signatureEngineExternalService.findSlotIdsByVersionIds(versionIds);
+            if (slotIds != null) {
+                slotIds.forEach(sid -> resourceIds.add(sid.toString()));
+            }
+        }
+
+        List<DocumentTraceabilityLogEntry> entries = auditTrailExternalService
+                .findTraceabilityLogsByResourceIds(new ArrayList<>(resourceIds), limit);
+
+        Map<UUID, String> displayNameCache = new HashMap<>();
+        return entries.stream()
+                .map(entry -> new DocumentTraceabilityEvent(
+                        entry.logId(),
+                        entry.timestamp(),
+                        entry.eventTypeCode(),
+                        entry.eventTypeName(),
+                        entry.category(),
+                        entry.severity(),
+                        entry.actorId(),
+                        resolveActorDisplayName(entry.actorId(), displayNameCache),
+                        entry.ipAddress(),
+                        entry.outcome(),
+                        entry.actionPayload(),
+                        entry.resourceType(),
+                        entry.resourceId(),
+                        entry.fileHash(),
+                        entry.rowSignature(),
+                        entry.previousRowSignature(),
+                        entry.chainVerified()
+                ))
+                .toList();
+    }
+
+    private String resolveActorDisplayName(UUID actorId, Map<UUID, String> cache) {
+        if (actorId == null) {
+            return "Sistema Ch'asca";
+        }
+        return cache.computeIfAbsent(actorId, id -> {
+            if (usersExternalService == null) {
+                return "Usuario " + id.toString().substring(0, 8);
+            }
+            return usersExternalService.fetchUserByAccountId(id)
+                    .or(() -> usersExternalService.fetchUserById(id))
+                    .map(User::getFullName)
+                    .orElse("Cuenta " + id.toString().substring(0, 8));
+        });
     }
 }
 

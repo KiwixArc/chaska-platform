@@ -1,41 +1,29 @@
 package org.com.platform.chaska.signatureengine.application.internal.queryservices.validity;
 
 import lombok.extern.slf4j.Slf4j;
-import org.bouncycastle.asn1.ASN1InputStream;
-import org.bouncycastle.asn1.ASN1OctetString;
-import org.bouncycastle.asn1.ASN1Primitive;
-import org.bouncycastle.asn1.x509.CRLDistPoint;
-import org.bouncycastle.asn1.x509.DistributionPoint;
-import org.bouncycastle.asn1.x509.DistributionPointName;
-import org.bouncycastle.asn1.x509.Extension;
-import org.bouncycastle.asn1.x509.GeneralName;
-import org.bouncycastle.asn1.x509.GeneralNames;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentLifecycleState;
 import org.com.platform.chaska.documentmanagement.interfaces.acl.document.DocumentManagementContextFacade.DocumentVersionVerificationSnapshot;
+import org.com.platform.chaska.shared.infrastructure.pki.PkiRevocationValidator;
+import org.com.platform.chaska.shared.infrastructure.pki.RevocationEvidence;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.acl.DocumentManagementExternalService;
+import org.com.platform.chaska.signatureengine.application.internal.outboundservices.pdf.PdfSignatureStampRendererPort;
 import org.com.platform.chaska.signatureengine.domain.model.aggregates.DigitalSignatureRecord;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.CertificateValidityReport;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.CertificateValidityStatus;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.DocumentValidityReport;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.DocumentValidityStatus;
 import org.com.platform.chaska.signatureengine.domain.services.CertificateValidityService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.ByteArrayInputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateNotYetValidException;
-import java.security.cert.X509CRL;
 import java.security.cert.X509Certificate;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Date;
 import java.util.List;
@@ -47,16 +35,26 @@ import java.util.UUID;
 public class CertificateValidityServiceImpl implements CertificateValidityService {
 
     private static final int EXPIRING_SOON_DAYS = 30;
-    private static final int REVOCATION_TIMEOUT_MS = 3000;
 
     private final DocumentManagementExternalService documentManagementExternalService;
-    private final HttpClient httpClient;
+    private final PkiRevocationValidator pkiRevocationValidator;
+    private final PdfSignatureStampRendererPort pdfSignatureStampRendererPort;
 
     public CertificateValidityServiceImpl(DocumentManagementExternalService documentManagementExternalService) {
+        this(documentManagementExternalService, new PkiRevocationValidator(), null);
+    }
+
+    @Autowired
+    public CertificateValidityServiceImpl(
+            DocumentManagementExternalService documentManagementExternalService,
+            @Autowired(required = false) PkiRevocationValidator pkiRevocationValidator,
+            @Autowired(required = false) PdfSignatureStampRendererPort pdfSignatureStampRendererPort
+    ) {
         this.documentManagementExternalService = documentManagementExternalService;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(REVOCATION_TIMEOUT_MS))
-                .build();
+        this.pkiRevocationValidator = pkiRevocationValidator != null
+                ? pkiRevocationValidator
+                : new PkiRevocationValidator();
+        this.pdfSignatureStampRendererPort = pdfSignatureStampRendererPort;
     }
 
     @Override
@@ -121,8 +119,11 @@ public class CertificateValidityServiceImpl implements CertificateValidityServic
             );
         }
 
-        RevocationCheckOutcome revocation = checkCrlRevocationGracefully(cert);
-        if (revocation == RevocationCheckOutcome.REVOKED) {
+        List<X509Certificate> issuerCandidates = pdfSignatureStampRendererPort != null
+                ? pdfSignatureStampRendererPort.resolveCertificateChain(cert)
+                : List.of();
+        RevocationEvidence evidence = pkiRevocationValidator.validateRevocation(cert, issuerCandidates);
+        if (evidence.isRevoked()) {
             return new CertificateValidityReport(
                     CertificateValidityStatus.REVOKED,
                     subjectDn,
@@ -132,11 +133,24 @@ public class CertificateValidityServiceImpl implements CertificateValidityServic
                     notAfter,
                     true,
                     "REVOKED",
-                    "El certificado digital X.509 ha sido revocado según la lista CRL de la autoridad certificadora."
+                    "El certificado digital X.509 ha sido revocado según la validación OCSP/CRL de la autoridad certificadora."
             );
         }
 
-        if (revocation == RevocationCheckOutcome.UNREACHABLE) {
+        if (!evidence.isReachable()) {
+            if (pkiRevocationValidator.isFailClosed()) {
+                return new CertificateValidityReport(
+                        CertificateValidityStatus.UNVERIFIABLE,
+                        subjectDn,
+                        issuerDn,
+                        serial,
+                        notBefore,
+                        notAfter,
+                        true,
+                        "REVOCATION_UNREACHABLE_FAIL_CLOSED",
+                        "No se pudo contactar a los servicios OCSP/CRL para validar el certificado (política fail-closed activa)."
+                );
+            }
             if (expiringSoon) {
                 return new CertificateValidityReport(
                         CertificateValidityStatus.EXPIRING_SOON,
@@ -307,79 +321,10 @@ public class CertificateValidityServiceImpl implements CertificateValidityServic
         }
     }
 
-    private RevocationCheckOutcome checkCrlRevocationGracefully(X509Certificate certificate) {
-        List<String> crlUrls = extractCrlDistributionUrls(certificate);
-        if (crlUrls.isEmpty()) {
-            return RevocationCheckOutcome.UNREACHABLE;
-        }
-        for (String url : crlUrls) {
-            try {
-                HttpRequest req = HttpRequest.newBuilder()
-                        .uri(URI.create(url))
-                        .timeout(Duration.ofMillis(REVOCATION_TIMEOUT_MS))
-                        .GET()
-                        .build();
-                HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
-                if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null) {
-                    CertificateFactory cf = CertificateFactory.getInstance("X.509");
-                    X509CRL crl = (X509CRL) cf.generateCRL(new ByteArrayInputStream(resp.body()));
-                    if (crl.isRevoked(certificate)) {
-                        return RevocationCheckOutcome.REVOKED;
-                    }
-                    return RevocationCheckOutcome.NOT_REVOKED;
-                }
-            } catch (Exception ex) {
-                log.debug("[CertificateValidityService] CRL endpoint {} unreachable: {}", url, ex.getMessage());
-            }
-        }
-        return RevocationCheckOutcome.UNREACHABLE;
-    }
-
-    private List<String> extractCrlDistributionUrls(X509Certificate cert) {
-        List<String> urls = new ArrayList<>();
-        try {
-            byte[] extValue = cert.getExtensionValue(Extension.cRLDistributionPoints.getId());
-            if (extValue == null) {
-                return urls;
-            }
-            try (ASN1InputStream asn1In = new ASN1InputStream(extValue)) {
-                ASN1Primitive octets = asn1In.readObject();
-                if (octets instanceof ASN1OctetString octetString) {
-                    try (ASN1InputStream dpIn = new ASN1InputStream(octetString.getOctets())) {
-                        CRLDistPoint distPoint = CRLDistPoint.getInstance(dpIn.readObject());
-                        for (DistributionPoint dp : distPoint.getDistributionPoints()) {
-                            DistributionPointName dpn = dp.getDistributionPoint();
-                            if (dpn != null && dpn.getType() == DistributionPointName.FULL_NAME) {
-                                GeneralNames gns = GeneralNames.getInstance(dpn.getName());
-                                for (GeneralName gn : gns.getNames()) {
-                                    if (gn.getTagNo() == GeneralName.uniformResourceIdentifier) {
-                                        String uri = gn.getName().toString();
-                                        if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                                            urls.add(uri);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception ex) {
-            log.debug("[CertificateValidityService] Unable to parse CRL distribution points: {}", ex.getMessage());
-        }
-        return urls;
-    }
-
     private LocalDateTime toLocalDateTime(Date date) {
         if (date == null) {
             return null;
         }
         return LocalDateTime.ofInstant(date.toInstant(), ZoneId.systemDefault());
-    }
-
-    private enum RevocationCheckOutcome {
-        NOT_REVOKED,
-        REVOKED,
-        UNREACHABLE
     }
 }

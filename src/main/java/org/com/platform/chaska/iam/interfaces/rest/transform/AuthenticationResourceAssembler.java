@@ -12,6 +12,7 @@ import org.com.platform.chaska.iam.interfaces.rest.resources.HardwareReauthVerif
 import org.com.platform.chaska.iam.interfaces.rest.resources.IssueChallengeResource;
 import org.com.platform.chaska.iam.interfaces.rest.resources.SignInResource;
 import org.com.platform.chaska.iam.interfaces.rest.resources.VerifyHardwareReauthResource;
+import org.com.platform.chaska.shared.domain.model.valueobjects.SignedIntentEnvelope;
 
 public final class AuthenticationResourceAssembler {
 
@@ -27,11 +28,19 @@ public final class AuthenticationResourceAssembler {
     }
 
     public static AuthenticationChallengeResource toResourceFromEntity(AuthenticationChallenge entity) {
+        return toResourceFromEntity(entity, null);
+    }
+
+    public static AuthenticationChallengeResource toResourceFromEntity(
+            AuthenticationChallenge entity,
+            SignedIntentEnvelope signingIntent
+    ) {
         return new AuthenticationChallengeResource(
                 entity.getChallengeId(),
                 entity.getUsername(),
                 entity.getNonce(),
-                entity.getExpiresAt()
+                entity.getExpiresAt(),
+                signingIntent
         );
     }
 

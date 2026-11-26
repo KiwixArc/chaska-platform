@@ -150,7 +150,9 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
                 account.getUsername(),
                 CHALLENGE_TTL_SECONDS
         );
-        return challengeRepository.save(challenge);
+        AuthenticationChallenge saved = challengeRepository.save(challenge);
+        saved.attachExpectedDni(account.getDocumentNumber());
+        return saved;
     }
 
     /**
@@ -405,7 +407,9 @@ public class AuthenticationCommandServiceImpl implements AuthenticationCommandSe
                 account.getUsername(),
                 REAUTH_CHALLENGE_TTL_SECONDS
         );
-        return challengeRepository.save(challenge);
+        AuthenticationChallenge saved = challengeRepository.save(challenge);
+        saved.attachExpectedDni(account.getDocumentNumber());
+        return saved;
     }
 
     /**

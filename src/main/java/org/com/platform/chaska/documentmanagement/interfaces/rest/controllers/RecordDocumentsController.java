@@ -29,6 +29,7 @@ import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.Docu
 import org.com.platform.chaska.documentmanagement.domain.services.RecordDocumentCommandService;
 import org.com.platform.chaska.documentmanagement.domain.services.RecordDocumentQueryService;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.CreateRecordRelationshipResource;
+import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.DocumentTraceabilityEventResource;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.DocumentVersionResource;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.RecordDocumentResource;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.RecordRelationshipResource;
@@ -323,6 +324,46 @@ public class RecordDocumentsController {
                 .map(RecordDocumentResourceAssembler::toVersionResource)
                 .toList();
         return ResponseEntity.ok(versions);
+    }
+
+    /**
+     * Retrieves cryptographically verified forensic audit trail events for a {@link RecordDocument},
+     * all of its {@link DocumentVersion} instances, and associated {@code SignatureSlot} records.
+     * Any collaborator authorized by {@code DocumentAccessGuard} (plus Step-Up PIN for restricted levels)
+     * may inspect the traceability timeline without requiring {@code audit:read}.
+     *
+     * @param documentId UUID of the parent {@link RecordDocument}
+     * @param limit      maximum number of events returned (clamped to {@code [1, 1000]}, default {@code 200})
+     * @return {@code 200 OK} with newest-first {@link DocumentTraceabilityEventResource} items
+     */
+    @PreAuthorize("isAuthenticated()")
+    @GetMapping("/{documentId}/audit-trail")
+    @Operation(
+            summary = "Retrieve document-scoped immutable audit trail timeline",
+            description = "Returns newest-first HMAC-SHA256 verified audit events across the RecordDocument, its DocumentVersions, and its SignatureSlots. Accessible to any caller authorized for the document (enforces ABAC department, sensitivity, and HTTP 428 Step-Up PIN when required)."
+    )
+    @ApiResponses(value = {
+            @ApiResponse(responseCode = "200", description = "Document traceability events retrieved successfully"),
+            @ApiResponse(responseCode = "401", description = "Missing or invalid Bearer JWT token",
+                    content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),
+            @ApiResponse(responseCode = "403", description = "Access denied by departmental or sensitivity policy",
+                    content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),
+            @ApiResponse(responseCode = "404", description = "RecordDocument not found",
+                    content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),
+            @ApiResponse(responseCode = "428", description = "Step-Up DNIe 3.0 PIN re-authentication required (X-Step-Up-Pin-Verified: true)",
+                    content = @Content(schema = @Schema(implementation = ErrorResponseResource.class)))
+    })
+    public ResponseEntity<List<DocumentTraceabilityEventResource>> getDocumentAuditTrail(
+            @PathVariable UUID documentId,
+            @Parameter(description = "Maximum number of events to return (clamped to 1..1000)")
+            @RequestParam(defaultValue = "200") int limit
+    ) {
+        List<DocumentTraceabilityEventResource> events = recordDocumentQueryService
+                .getDocumentAuditTrail(documentId, limit)
+                .stream()
+                .map(RecordDocumentResourceAssembler::toTraceabilityEventResource)
+                .toList();
+        return ResponseEntity.ok(events);
     }
 
     /**

@@ -77,9 +77,22 @@ public class AuditTrailExternalService {
             String oldValue,
             String newValue
     ) {
+        enqueueIamEvent(actorAccountId, null, eventTypeCode, details, resourceType, resourceId, oldValue, newValue);
+    }
+
+    public void enqueueIamEvent(
+            UUID actorAccountId,
+            String clientIpAddress,
+            String eventTypeCode,
+            String details,
+            ResourceType resourceType,
+            String resourceId,
+            String oldValue,
+            String newValue
+    ) {
         auditTrailContextFacade.enqueueForensicEvent(
                 actorAccountId,
-                null,
+                clientIpAddress,
                 eventTypeCode,
                 details,
                 resourceType,

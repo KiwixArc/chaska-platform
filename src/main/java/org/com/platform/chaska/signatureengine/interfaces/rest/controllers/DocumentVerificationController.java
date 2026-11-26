@@ -267,13 +267,15 @@ public class DocumentVerificationController {
             @RequestBody(required = false) PrepareDigitalSignatureResource resource
     ) {
         UUID slotId = resource != null ? resource.slotId() : null;
-        var report = signatureSlotCommandService.prepareSignatureDigest(versionId, slotId);
+        String signerCertificatePem = resource != null ? resource.signerCertificatePem() : null;
+        var report = signatureSlotCommandService.prepareSignatureDigest(versionId, slotId, signerCertificatePem);
         return ResponseEntity.ok(new PreparedDigitalSignatureResource(
                 report.documentVersionId(),
                 report.slotId(),
                 report.preparedDocumentHash(),
                 report.originalVersionHash(),
-                report.subFilter()
+                report.subFilter(),
+                report.signingIntent()
         ));
     }
 
