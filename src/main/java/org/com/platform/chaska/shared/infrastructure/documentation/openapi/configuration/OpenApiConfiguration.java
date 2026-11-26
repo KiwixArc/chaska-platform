@@ -17,17 +17,18 @@ import java.util.List;
 
 /**
  * Enterprise OpenAPI 3 / Swagger configuration for Project Ch'asca.
- * Configures Zero Trust security schemes (Cloudflare Access mTLS certificate headers),
+ * Configures Zero Trust security schemes (Cloudflare Access mTLS certificate
+ * headers),
  * API documentation metadata, and interactive server environments.
  */
 @Configuration
 public class OpenApiConfiguration {
 
-    @Value("${documentation.application.description:Chaska Zero Trust Document Management}")
-    private String applicationDescription;
+        @Value("${documentation.application.description:Chaska Zero Trust Document Management}")
+        private String applicationDescription;
 
-    @Value("${documentation.application.version:1.0.0}")
-    private String applicationVersion;
+        @Value("${documentation.application.version:1.0.0}")
+        private String applicationVersion;
 
     @Bean
     public OpenAPI platformOpenApi() {
