@@ -32,7 +32,6 @@ public class OpenApiConfiguration {
     @Bean
     public OpenAPI platformOpenApi() {
         final String bearerAuthSecuritySchemeName = "BearerAuthentication";
-        final String mtlsSecuritySchemeName = "ClientCertDni";
         final String pinAuthSecuritySchemeName = "StepUpPinVerified";
         final String sensitivitySecuritySchemeName = "TargetSensitivity";
 
@@ -53,11 +52,10 @@ public class OpenApiConfiguration {
                         .url("https://chasca.ngo/docs/architecture"))
                 .servers(List.of(
                         new Server().url("http://localhost:8080").description("Local Development Environment"),
-                        new Server().url("https://api.chasca.ngo").description("Cloudflare Zero Trust Perimeter (Production)")
+                        new Server().url("https://api.chaska.lat").description("Cloudflare Zero Trust Perimeter (Production)")
                 ))
                 .addSecurityItem(new SecurityRequirement()
                         .addList(bearerAuthSecuritySchemeName)
-                        .addList(mtlsSecuritySchemeName)
                         .addList(pinAuthSecuritySchemeName)
                         .addList(sensitivitySecuritySchemeName))
                 .components(new Components()
@@ -68,12 +66,6 @@ public class OpenApiConfiguration {
                                         .scheme("bearer")
                                         .bearerFormat("JWT")
                                         .description("Stateless Zero Trust JWT Bearer access token issued by POST /api/v1/authentication/sign-in"))
-                        .addSecuritySchemes(mtlsSecuritySchemeName,
-                                new SecurityScheme()
-                                        .name("X-Client-Cert-DNI")
-                                        .type(SecurityScheme.Type.APIKEY)
-                                        .in(SecurityScheme.In.HEADER)
-                                        .description("8-digit Peruvian National Identity Document (DNIe 3.0) forwarded by Cloudflare Access mTLS"))
                         .addSecuritySchemes(pinAuthSecuritySchemeName,
                                 new SecurityScheme()
                                         .name("X-Step-Up-Pin-Verified")
