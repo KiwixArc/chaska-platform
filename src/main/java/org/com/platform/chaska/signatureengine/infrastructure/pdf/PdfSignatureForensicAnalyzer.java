@@ -6,6 +6,7 @@ import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSBase;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSNumber;
 import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.pdfparser.PDFStreamParser;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -14,6 +15,7 @@ import org.apache.pdfbox.pdmodel.PDResources;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
 import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotation;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceDictionary;
@@ -85,12 +87,17 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Forensic analyzer inspecting real PDF binaries using Apache PDFBox 3.x and Bouncy Castle.
+ * Forensic analyzer inspecting real PDF binaries using Apache PDFBox 3.x and
+ * Bouncy Castle.
  * <p>
- * Evaluates all {@code /Sig} dictionaries (CMS cryptographic validity, X.509 identity, RFC 3161 TSA,
- * PAdES-BASELINE profile, {@code /DSS} LTV data, {@code /ByteRange} coverage up to EOF) and detects
- * visual spoofing vectors ({@code A1_VISUAL_IDENTITY_MISMATCH}, {@code A2_UNLINKED_VISUAL_STAMP},
- * {@code A3_UNSIGNED_VISUAL_FORGERY}) as well as post-signature {@code SHADOW_POST_SIGNATURE_UPDATE}.
+ * Evaluates all {@code /Sig} dictionaries (CMS cryptographic validity, X.509
+ * identity, RFC 3161 TSA,
+ * PAdES-BASELINE profile, {@code /DSS} LTV data, {@code /ByteRange} coverage up
+ * to EOF) and detects
+ * visual spoofing vectors ({@code A1_VISUAL_IDENTITY_MISMATCH},
+ * {@code A2_UNLINKED_VISUAL_STAMP},
+ * {@code A3_UNSIGNED_VISUAL_FORGERY}) as well as post-signature
+ * {@code SHADOW_POST_SIGNATURE_UPDATE}.
  */
 @Slf4j
 @Service
@@ -99,21 +106,17 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
     private static final Pattern DNI_LABELED_PATTERN = Pattern.compile("(?i)\\bDNI\\s*[:#\\-]?\\s*(\\d{8})\\b");
     private static final Pattern EIGHT_DIGIT_PATTERN = Pattern.compile("\\b(\\d{8})\\b");
     private static final Pattern STRONG_STAMP_PHRASE_PATTERN = Pattern.compile(
-            "(?i)(firmad[oa]\\s+digitalmente|firma\\s+digital\\s+verificada|validado\\s+digitalmente|documento\\s+firmado\\s+electr[oó]nicamente)"
-    );
+            "(?i)(firmad[oa]\\s+digitalmente|firma\\s+digital\\s+verificada|validado\\s+digitalmente|documento\\s+firmado\\s+electr[oó]nicamente)");
     private static final Pattern ANNOT_FORGERY_PATTERN = Pattern.compile(
-            "(?i)(firmad[oa]\\s+digitalmente|firma\\s+digital|validado|certificado\\s+digital|\\bdni\\s*[:#\\-]?\\s*\\d{8}\\b)"
-    );
+            "(?i)(firmad[oa]\\s+digitalmente|firma\\s+digital|validado|certificado\\s+digital|\\bdni\\s*[:#\\-]?\\s*\\d{8}\\b)");
     private static final Pattern ANCHOR_TAG_PATTERN = Pattern.compile("\\[\\[SIG:[^\\]]+\\]\\]");
     private static final Pattern SIGNER_LINE_AFTER_KEYWORD = Pattern.compile(
-            "(?i)(?:firmado\\s+digitalmente\\s+por|firmado\\s+por|titular)\\s*[:\\-]\\s*([^|\\r\\n]{3,80})"
-    );
+            "(?i)(?:firmado\\s+digitalmente\\s+por|firmado\\s+por|titular)\\s*[:\\-]\\s*([^|\\r\\n]{3,80})");
     private static final Set<String> NON_NAME_TOKENS = Set.of(
             "DNI", "FIRMA", "DIGITAL", "VERIFICADA", "DNIE", "ROL", "FECHA", "SHA", "SHA256",
             "VALIDADO", "FIRMADO", "DIGITALMENTE", "POR", "ELABORACION", "REVISION", "APROBACION",
             "AUTOR", "REVISOR", "APROBADOR", "LOCAL", "UTC", "RFC3161", "CHASCA", "PERU",
-            "DOCUMENTO", "FIRMANTE", "AUTORIZADO", "CERTIFICADO", "CERTIFICADA"
-    );
+            "DOCUMENTO", "FIRMANTE", "AUTORIZADO", "CERTIFICADO", "CERTIFICADA");
 
     static {
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
@@ -144,12 +147,10 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                 COSDictionary sigDict = pdSig.getCOSObject();
                 String fieldName = sigToFieldName.getOrDefault(
                         sigDict,
-                        trimToNull(pdSig.getName()) != null ? pdSig.getName().trim() : "Signature_" + (i + 1)
-                );
+                        trimToNull(pdSig.getName()) != null ? pdSig.getName().trim() : "Signature_" + (i + 1));
 
                 EmbeddedPdfSignatureInfo info = inspectSingleSignature(
-                        pdSig, fieldName, pdfBytes, trimmedLength, dssDict
-                );
+                        pdSig, fieldName, pdfBytes, trimmedLength, dssDict);
                 embeddedSignatures.add(info);
                 sigDictToInfo.put(sigDict, info);
 
@@ -167,15 +168,20 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
 
             List<VisualForgeryWarningInfo> warnings = new ArrayList<>();
 
-            // 1. Check post-signature shadow / incremental updates
-            detectShadowPostSignatureUpdates(pdfBytes, trimmedLength, doc, dssDict, embeddedSignatures, coverages, warnings);
+            // 1. Check post-signature shadow / incremental updates and /Perms /DocMDP
+            // certification rules
+            detectShadowPostSignatureUpdates(pdfBytes, trimmedLength, doc, dssDict, embeddedSignatures, coverages,
+                    warnings);
+            detectDocMdpCertificationViolations(doc, pdfBytes, trimmedLength, dssDict, warnings);
 
-            // 2. Check page widgets, annotations, and page-level fake stamps (A1, A2, A3)
+            // 2. Check page widgets, annotations, and page-level fake stamps (A1, A2, A3,
+            // raster)
             detectVisualForgeries(doc, sigDictToInfo, anyValidSignature, warnings);
 
             return new PdfForensicAnalysisReport(embeddedSignatures, warnings);
         } catch (Exception ex) {
-            log.debug("[PdfSignatureForensicAnalyzer] Failed to parse PDF binary for forensic inspection: {}", ex.getMessage());
+            log.debug("[PdfSignatureForensicAnalyzer] Failed to parse PDF binary for forensic inspection: {}",
+                    ex.getMessage());
             return PdfForensicAnalysisReport.empty();
         }
     }
@@ -185,8 +191,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             String fieldName,
             byte[] pdfBytes,
             int trimmedLength,
-            COSDictionary dssDict
-    ) {
+            COSDictionary dssDict) {
         String subFilter = trimToNull(pdSig.getSubFilter());
         int[] byteRange = pdSig.getByteRange();
         boolean validByteRangeStructure = byteRange != null
@@ -231,18 +236,21 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                         byte[] tokenDigest = tst.getTimeStampInfo().getMessageImprintDigest();
                         cmsValid = Arrays.equals(expectedDigest, tokenDigest);
                         if (tst.getTimeStampInfo().getGenTime() != null) {
-                            signingTime = LocalDateTime.ofInstant(tst.getTimeStampInfo().getGenTime().toInstant(), ZoneOffset.UTC);
+                            signingTime = LocalDateTime.ofInstant(tst.getTimeStampInfo().getGenTime().toInstant(),
+                                    ZoneOffset.UTC);
                         }
                     }
                 } catch (Exception ex) {
-                    log.debug("[PdfSignatureForensicAnalyzer] DocTimeStamp parse failed for {}: {}", fieldName, ex.getMessage());
+                    log.debug("[PdfSignatureForensicAnalyzer] DocTimeStamp parse failed for {}: {}", fieldName,
+                            ex.getMessage());
                 }
             } else {
                 try (ASN1InputStream asn1In = new ASN1InputStream(contents)) {
                     ASN1Primitive obj = asn1In.readObject();
                     if (obj != null) {
                         ContentInfo contentInfo = ContentInfo.getInstance(obj);
-                        CMSSignedData cmsSignedData = new CMSSignedData(new CMSProcessableByteArray(signedContent), contentInfo);
+                        CMSSignedData cmsSignedData = new CMSSignedData(new CMSProcessableByteArray(signedContent),
+                                contentInfo);
                         SignerInformationStore signerInfos = cmsSignedData.getSignerInfos();
                         Store<X509CertificateHolder> certStore = cmsSignedData.getCertificates();
 
@@ -272,7 +280,8 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                         }
                     }
                 } catch (Exception ex) {
-                    log.debug("[PdfSignatureForensicAnalyzer] CMS inspection failed for {}: {}", fieldName, ex.getMessage());
+                    log.debug("[PdfSignatureForensicAnalyzer] CMS inspection failed for {}: {}", fieldName,
+                            ex.getMessage());
                 }
             }
         }
@@ -290,8 +299,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                 cmsValid,
                 byteRangeCoversWholeDocument,
                 hasRfc3161Timestamp,
-                hasDssValidationData
-        );
+                hasDssValidationData);
     }
 
     private void detectShadowPostSignatureUpdates(
@@ -301,15 +309,15 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             COSDictionary dssDict,
             List<EmbeddedPdfSignatureInfo> embeddedSignatures,
             List<SigCoverage> coverages,
-            List<VisualForgeryWarningInfo> warnings
-    ) {
+            List<VisualForgeryWarningInfo> warnings) {
         if (embeddedSignatures.isEmpty() || coverages.isEmpty()) {
             return;
         }
         coverages.sort(Comparator.comparingLong(SigCoverage::coveredEnd));
         SigCoverage latestCoverage = coverages.get(coverages.size() - 1);
 
-        // Check between earlier signatures and subsequent signatures for unexpected page content changes
+        // Check between earlier signatures and subsequent signatures for unexpected
+        // page content changes
         for (int i = 0; i < coverages.size() - 1; i++) {
             SigCoverage earlier = coverages.get(i);
             SigCoverage next = coverages.get(i + 1);
@@ -323,8 +331,8 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                         "CRITICAL",
                         null,
                         earlier.fieldName(),
-                        "Se detectaron modificaciones ocultas en el contenido de página entre firmas incrementales posteriores a '" + earlier.fieldName() + "'."
-                ));
+                        "Se detectaron modificaciones ocultas en el contenido de página entre firmas incrementales posteriores a '"
+                                + earlier.fieldName() + "'."));
             }
         }
 
@@ -338,11 +346,12 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                         "CRITICAL",
                         null,
                         latestCoverage.fieldName(),
-                        "El rango /ByteRange de la firma '" + latestCoverage.fieldName() + "' no cubre la totalidad del documento hasta EOF (posible actualización shadow post-firma)."
-                ));
+                        "El rango /ByteRange de la firma '" + latestCoverage.fieldName()
+                                + "' no cubre la totalidad del documento hasta EOF (posible actualización shadow post-firma)."));
             }
         } else {
-            // Also flag any signature whose ByteRange explicitly failed even though it was the only/last one
+            // Also flag any signature whose ByteRange explicitly failed even though it was
+            // the only/last one
             for (EmbeddedPdfSignatureInfo sig : embeddedSignatures) {
                 if (!sig.byteRangeCoversWholeDocument()
                         && sig.fieldName().equals(latestCoverage.fieldName())
@@ -365,8 +374,8 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                         "CRITICAL",
                         null,
                         sig.fieldName(),
-                        "La firma '" + sig.fieldName() + "' presenta un /ByteRange inconsistente con el tamaño del archivo PDF."
-                ));
+                        "La firma '" + sig.fieldName()
+                                + "' presenta un /ByteRange inconsistente con el tamaño del archivo PDF."));
             }
         }
     }
@@ -405,7 +414,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
 
     private boolean hasUnauthorizedPageMutation(byte[] earlierBytes, byte[] laterBytes, boolean allowOnlyDss) {
         try (PDDocument earlierDoc = Loader.loadPDF(earlierBytes);
-             PDDocument laterDoc = Loader.loadPDF(laterBytes)) {
+                PDDocument laterDoc = Loader.loadPDF(laterBytes)) {
             return hasUnauthorizedPageMutation(earlierDoc, laterDoc, allowOnlyDss);
         } catch (Exception ex) {
             return true;
@@ -464,8 +473,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             PDDocument doc,
             Map<COSDictionary, EmbeddedPdfSignatureInfo> sigDictToInfo,
             boolean anyValidSignature,
-            List<VisualForgeryWarningInfo> warnings
-    ) throws IOException {
+            List<VisualForgeryWarningInfo> warnings) throws IOException {
         Map<COSDictionary, String> widgetToFieldName = mapWidgetsToFieldNames(doc);
 
         for (int pageIdx = 0; pageIdx < doc.getNumberOfPages(); pageIdx++) {
@@ -477,10 +485,11 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                 if (annot instanceof PDAnnotationWidget widget) {
                     String fieldName = widgetToFieldName.getOrDefault(
                             widget.getCOSObject(),
-                            trimToNull(widget.getAnnotationName()) != null ? widget.getAnnotationName() : "Widget_P" + pageNumber
-                    );
+                            trimToNull(widget.getAnnotationName()) != null ? widget.getAnnotationName()
+                                    : "Widget_P" + pageNumber);
                     if (isSignatureWidget(widget, doc.getDocumentCatalog().getAcroForm())) {
-                        COSDictionary vDict = resolveSignatureDictionaryForWidget(widget, doc.getDocumentCatalog().getAcroForm());
+                        COSDictionary vDict = resolveSignatureDictionaryForWidget(widget,
+                                doc.getDocumentCatalog().getAcroForm());
                         EmbeddedPdfSignatureInfo linkedSig = vDict != null ? sigDictToInfo.get(vDict) : null;
                         String visualText = extractWidgetVisualText(doc, page, pageNumber, widget);
 
@@ -492,8 +501,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                                     fieldName,
                                     anyValidSignature
                                             ? "Campo de firma visual '/Sig' sin firma criptográfica CMS válida vinculado (vector A2)."
-                                            : "Campo de firma visual '/Sig' sin contenido criptográfico válido en documento sin firmas válidas (vector A3)."
-                            ));
+                                            : "Campo de firma visual '/Sig' sin contenido criptográfico válido en documento sin firmas válidas (vector A3)."));
                         } else {
                             if (widget.getRectangle() != null) {
                                 validSigRectsOnPage.add(widget.getRectangle());
@@ -501,34 +509,52 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                             checkVisualIdentityMismatch(linkedSig, visualText, pageNumber, fieldName, warnings);
                         }
                     } else {
-                        String widgetText = combineNonEmpty(annot.getContents(), extractWidgetVisualText(doc, page, pageNumber, widget));
+                        String widgetText = combineNonEmpty(annot.getContents(),
+                                extractWidgetVisualText(doc, page, pageNumber, widget));
                         if (ANNOT_FORGERY_PATTERN.matcher(widgetText).find()) {
                             warnings.add(new VisualForgeryWarningInfo(
                                     anyValidSignature ? "A2_UNLINKED_VISUAL_STAMP" : "A3_UNSIGNED_VISUAL_FORGERY",
                                     anyValidSignature ? "HIGH" : "CRITICAL",
                                     pageNumber,
                                     fieldName,
-                                    "Anotación /Widget no vinculada a un diccionario /Sig contiene texto simulando firma digital."
-                            ));
+                                    "Anotación /Widget no vinculada a un diccionario /Sig contiene texto simulando firma digital."));
+                        } else if (hasAppearanceRasterImage(annot)) {
+                            warnings.add(new VisualForgeryWarningInfo(
+                                    anyValidSignature ? "A2_UNLINKED_VISUAL_STAMP" : "A3_UNSIGNED_VISUAL_FORGERY",
+                                    anyValidSignature ? "HIGH" : "CRITICAL",
+                                    pageNumber,
+                                    fieldName,
+                                    "Anotación /Widget sin diccionario /Sig contiene una imagen rasterizada en /AP (posible sello visual apócrifo A2/A3)."));
                         }
                     }
                 } else {
-                    String annotText = combineNonEmpty(annot.getContents(), extractAnnotationAppearanceText(doc, page, pageNumber, annot));
+                    String annotText = combineNonEmpty(annot.getContents(),
+                            extractAnnotationAppearanceText(doc, page, pageNumber, annot));
+                    String annotName = trimToNull(annot.getAnnotationName());
+                    String label = annotName != null ? annotName
+                            : (annot.getSubtype() != null ? annot.getSubtype() : "Annotation_P" + pageNumber);
                     if (ANNOT_FORGERY_PATTERN.matcher(annotText).find()) {
-                        String annotName = trimToNull(annot.getAnnotationName());
-                        String label = annotName != null ? annotName : (annot.getSubtype() != null ? annot.getSubtype() : "Annotation_P" + pageNumber);
                         warnings.add(new VisualForgeryWarningInfo(
                                 anyValidSignature ? "A2_UNLINKED_VISUAL_STAMP" : "A3_UNSIGNED_VISUAL_FORGERY",
                                 anyValidSignature ? "HIGH" : "CRITICAL",
                                 pageNumber,
                                 label,
-                                "Anotación '" + label + "' contiene texto de sello o firma sin respaldo criptográfico /Sig."
-                        ));
+                                "Anotación '" + label
+                                        + "' contiene texto de sello o firma sin respaldo criptográfico /Sig."));
+                    } else if ("Stamp".equalsIgnoreCase(annot.getSubtype()) || hasAppearanceRasterImage(annot)) {
+                        warnings.add(new VisualForgeryWarningInfo(
+                                anyValidSignature ? "A2_UNLINKED_VISUAL_STAMP" : "A3_UNSIGNED_VISUAL_FORGERY",
+                                anyValidSignature ? "HIGH" : "CRITICAL",
+                                pageNumber,
+                                label,
+                                "Anotación '" + label
+                                        + "' de tipo sello o con imagen rasterizada en /AP carece de respaldo criptográfico /Sig (vector A2/A3 rasterizado)."));
                     }
                 }
             }
 
-            // Inspect page content stream text outside valid /Sig widgets for forged visual stamps drawn directly onto the page
+            // Inspect page content stream text outside valid /Sig widgets for forged visual
+            // stamps drawn directly onto the page
             String pageText = extractPageText(doc, pageNumber);
             String cleanedPageText = ANCHOR_TAG_PATTERN.matcher(pageText).replaceAll("");
             if (!cleanedPageText.isBlank()) {
@@ -541,8 +567,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                             "PageContent_P" + pageNumber,
                             anyValidSignature
                                     ? "Se detectó un sello visual de firma impreso en el contenido de la página sin diccionario /Sig vinculado (vector A2)."
-                                    : "Se detectó un sello visual de firma apócrifo en la página sin ninguna firma criptográfica válida (vector A3)."
-                    ));
+                                    : "Se detectó un sello visual de firma apócrifo en la página sin ninguna firma criptográfica válida (vector A3)."));
                 }
             }
         }
@@ -553,8 +578,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             String visualText,
             int pageNumber,
             String fieldName,
-            List<VisualForgeryWarningInfo> warnings
-    ) {
+            List<VisualForgeryWarningInfo> warnings) {
         if (visualText == null || visualText.isBlank()) {
             return;
         }
@@ -572,8 +596,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                             pageNumber,
                             fieldName,
                             "Discrepancia visual A1: el sello muestra DNI " + printedDni
-                                    + " pero el certificado X.509 pertenece al DNI " + linkedSig.signerDni() + "."
-                    ));
+                                    + " pero el certificado X.509 pertenece al DNI " + linkedSig.signerDni() + "."));
                     return;
                 }
             }
@@ -582,15 +605,15 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
         // 2. Check signer Common Name mismatch against printed name in stamp
         if (linkedSig.signerCommonName() != null && !linkedSig.signerCommonName().isBlank()) {
             String printedNameCandidate = extractPrintedNameCandidate(visualText);
-            if (printedNameCandidate != null && !namesMatchByTokens(printedNameCandidate, linkedSig.signerCommonName())) {
+            if (printedNameCandidate != null
+                    && !namesMatchByTokens(printedNameCandidate, linkedSig.signerCommonName())) {
                 warnings.add(new VisualForgeryWarningInfo(
                         "A1_VISUAL_IDENTITY_MISMATCH",
                         "CRITICAL",
                         pageNumber,
                         fieldName,
                         "Discrepancia visual A1: el nombre impreso en el sello ('" + printedNameCandidate
-                                + "') no coincide con el titular X.509 ('" + linkedSig.signerCommonName() + "')."
-                ));
+                                + "') no coincide con el titular X.509 ('" + linkedSig.signerCommonName() + "')."));
             }
         }
     }
@@ -708,8 +731,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             PDDocument doc,
             PDPage page,
             int pageNumber,
-            PDAppearanceStream apStream
-    ) {
+            PDAppearanceStream apStream) {
         if (apStream == null) {
             return "";
         }
@@ -725,8 +747,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             int pageNumber,
             PDFormXObject form,
             Set<COSBase> visited,
-            StringBuilder collector
-    ) {
+            StringBuilder collector) {
         if (form == null || !visited.add(form.getCOSObject())) {
             return;
         }
@@ -752,7 +773,8 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                         }
                         collector.append(lineBuf.toString().trim());
                         lineBuf.setLength(0);
-                    } else if ("ET".equals(name) || "Td".equals(name) || "TD".equals(name) || "Tm".equals(name) || "T*".equals(name)) {
+                    } else if ("ET".equals(name) || "Td".equals(name) || "TD".equals(name) || "Tm".equals(name)
+                            || "T*".equals(name)) {
                         if (!lineBuf.isEmpty()) {
                             if (!collector.isEmpty()) {
                                 collector.append('\n');
@@ -770,7 +792,8 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
                 collector.append(lineBuf.toString().trim());
             }
         } catch (Exception ex) {
-            log.debug("[PdfSignatureForensicAnalyzer] Could not parse tokens from /AP form stream: {}", ex.getMessage());
+            log.debug("[PdfSignatureForensicAnalyzer] Could not parse tokens from /AP form stream: {}",
+                    ex.getMessage());
         }
 
         try {
@@ -901,8 +924,7 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             return signer.verify(
                     new JcaSimpleSignerInfoVerifierBuilder()
                             .setProvider(BouncyCastleProvider.PROVIDER_NAME)
-                            .build(certHolder)
-            );
+                            .build(certHolder));
         } catch (Exception ex) {
             try {
                 return signer.verify(new JcaSimpleSignerInfoVerifierBuilder().build(certHolder));
@@ -1092,6 +1114,121 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
         }
         String t = val.trim();
         return t.isEmpty() ? null : t;
+    }
+
+    private void detectDocMdpCertificationViolations(
+            PDDocument fullDoc,
+            byte[] pdfBytes,
+            int trimmedLength,
+            COSDictionary dssDict,
+            List<VisualForgeryWarningInfo> warnings) {
+        COSDictionary catalog = fullDoc.getDocumentCatalog().getCOSObject();
+        COSDictionary perms = catalog.getCOSDictionary(COSName.getPDFName("Perms"));
+        if (perms == null) {
+            return;
+        }
+        COSDictionary docMdpSigDict = perms.getCOSDictionary(COSName.getPDFName("DocMDP"));
+        if (docMdpSigDict == null) {
+            return;
+        }
+
+        int permLevel = extractDocMdpPermissionLevel(docMdpSigDict);
+        PDSignature certSig = new PDSignature(docMdpSigDict);
+        int[] br = certSig.getByteRange();
+        if (br == null || br.length != 4 || br[0] != 0 || br[2] <= 0 || br[3] <= 0) {
+            return;
+        }
+        long coveredEnd = (long) br[2] + (long) br[3];
+        if (coveredEnd <= pdfBytes.length && coveredEnd < trimmedLength) {
+            byte[] prefixBytes = Arrays.copyOf(pdfBytes, (int) coveredEnd);
+            if (permLevel == 1) {
+                boolean pureDss = dssDict != null && isPureDssUpdate(prefixBytes, fullDoc);
+                if (!pureDss) {
+                    warnings.add(new VisualForgeryWarningInfo(
+                            "DOCMDP_CERTIFICATION_VIOLATION",
+                            "CRITICAL",
+                            null,
+                            "DocMDP_P1",
+                            "Violación de certificación /Perms /DocMDP (P=1): el documento presenta actualizaciones incrementales posteriores no permitidas."));
+                }
+            } else if (permLevel == 2 || permLevel == 3) {
+                if (hasUnauthorizedPageMutation(prefixBytes, pdfBytes, false)) {
+                    warnings.add(new VisualForgeryWarningInfo(
+                            "DOCMDP_CERTIFICATION_VIOLATION",
+                            "CRITICAL",
+                            null,
+                            "DocMDP_P" + permLevel,
+                            "Violación de certificación /Perms /DocMDP (P=" + permLevel
+                                    + "): se detectó alteración no autorizada del contenido de página tras la firma certificadora."));
+                }
+            }
+        }
+    }
+
+    private int extractDocMdpPermissionLevel(COSDictionary docMdpSigDict) {
+        COSBase refBase = docMdpSigDict.getDictionaryObject(COSName.getPDFName("Reference"));
+        if (refBase instanceof COSArray refArray) {
+            COSName docMdpName = COSName.getPDFName("DocMDP");
+            COSName methodKey = COSName.getPDFName("TransformMethod");
+            COSName paramsKey = COSName.getPDFName("TransformParams");
+            COSName pKey = COSName.getPDFName("P");
+            for (int i = 0; i < refArray.size(); i++) {
+                COSBase item = refArray.getObject(i);
+                if (item instanceof COSDictionary refDict && docMdpName.equals(refDict.getCOSName(methodKey))) {
+                    COSDictionary params = refDict.getCOSDictionary(paramsKey);
+                    if (params != null && params.getDictionaryObject(pKey) instanceof COSNumber pNum) {
+                        return pNum.intValue();
+                    }
+                }
+            }
+        }
+        return 2; // ISO 32000-2 default for DocMDP when /P is omitted
+    }
+
+    private boolean hasAppearanceRasterImage(PDAnnotation annot) {
+        PDAppearanceDictionary apDict = annot.getAppearance();
+        if (apDict == null) {
+            return false;
+        }
+        PDAppearanceEntry normal = apDict.getNormalAppearance();
+        if (normal == null) {
+            return false;
+        }
+        Set<COSBase> visited = new HashSet<>();
+        if (normal.isStream()) {
+            return formContainsRasterImage(normal.getAppearanceStream(), visited);
+        } else if (normal.isSubDictionary()) {
+            for (PDAppearanceStream subStream : normal.getSubDictionary().values()) {
+                if (formContainsRasterImage(subStream, visited)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean formContainsRasterImage(PDFormXObject form, Set<COSBase> visited) {
+        if (form == null || !visited.add(form.getCOSObject())) {
+            return false;
+        }
+        try {
+            PDResources resources = form.getResources();
+            if (resources != null) {
+                for (COSName xObjName : resources.getXObjectNames()) {
+                    PDXObject xObj = resources.getXObject(xObjName);
+                    if (xObj instanceof PDImageXObject) {
+                        return true;
+                    }
+                    if (xObj instanceof PDFormXObject nestedForm && formContainsRasterImage(nestedForm, visited)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("[PdfSignatureForensicAnalyzer] Could not inspect /AP XObjects for raster image: {}",
+                    ex.getMessage());
+        }
+        return false;
     }
 
     private record SigCoverage(String fieldName, long coveredEnd, boolean valid) {

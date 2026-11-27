@@ -27,8 +27,10 @@ import java.util.Base64;
 import java.util.Objects;
 
 /**
- * Cryptographic service minting and verifying Ed25519-signed {@link SignedIntentEnvelope}
- * structures for {@code SIGN_DOCUMENT_DIGEST} and {@code SIGN_AUTH_CHALLENGE} hardware operations.
+ * Cryptographic service minting and verifying Ed25519-signed
+ * {@link SignedIntentEnvelope}
+ * structures for {@code SIGN_DOCUMENT_DIGEST} and {@code SIGN_AUTH_CHALLENGE}
+ * hardware operations.
  */
 @Slf4j
 @Service
@@ -47,8 +49,7 @@ public class SigningIntentService {
 
     @Autowired
     public SigningIntentService(
-            @Value("${security.signing-intent.private-key-base64:}") String configuredPrivateKeyBase64
-    ) {
+            @Value("${security.signing-intent.private-key-base64:}") String configuredPrivateKeyBase64) {
         this.objectMapper = new ObjectMapper();
         KeyPair pair = initializeKeyPair(configuredPrivateKeyBase64);
         this.privateKey = pair.getPrivate();
@@ -63,7 +64,7 @@ public class SigningIntentService {
 
             Signature signer = Signature.getInstance(ALGORITHM);
             signer.initSign(privateKey);
-            signer.update(payloadJsonBytes);
+            signer.update(payloadBase64Url.getBytes(StandardCharsets.UTF_8));
             byte[] signatureBytes = signer.sign();
             String signatureBase64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(signatureBytes);
 
@@ -71,8 +72,7 @@ public class SigningIntentService {
                     payloadBase64Url,
                     signatureBase64Url,
                     ALGORITHM,
-                    KEY_ID
-            );
+                    KEY_ID);
         } catch (Exception ex) {
             throw new IllegalStateException("Failed to sign SigningIntentPayload with Ed25519", ex);
         }
@@ -86,11 +86,11 @@ public class SigningIntentService {
             return false;
         }
         try {
-            byte[] payloadBytes = Base64.getUrlDecoder().decode(envelope.payloadBase64Url());
+            Base64.getUrlDecoder().decode(envelope.payloadBase64Url());
             byte[] sigBytes = Base64.getUrlDecoder().decode(envelope.signatureBase64Url());
             Signature verifier = Signature.getInstance(ALGORITHM);
             verifier.initVerify(publicKey);
-            verifier.update(payloadBytes);
+            verifier.update(envelope.payloadBase64Url().getBytes(StandardCharsets.UTF_8));
             return verifier.verify(sigBytes);
         } catch (Exception ex) {
             return false;
@@ -123,7 +123,8 @@ public class SigningIntentService {
                 PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(pkcs8Bytes));
 
                 PrivateKeyInfo privInfo = PrivateKeyInfo.getInstance(pkcs8Bytes);
-                Ed25519PrivateKeyParameters bcPriv = (Ed25519PrivateKeyParameters) PrivateKeyFactory.createKey(privInfo);
+                Ed25519PrivateKeyParameters bcPriv = (Ed25519PrivateKeyParameters) PrivateKeyFactory
+                        .createKey(privInfo);
                 Ed25519PublicKeyParameters bcPub = bcPriv.generatePublicKey();
                 SubjectPublicKeyInfo pubInfo = SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(bcPub);
                 PublicKey pub = kf.generatePublic(new X509EncodedKeySpec(pubInfo.getEncoded()));

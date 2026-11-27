@@ -103,6 +103,38 @@ class SharedSecurityAndPkiHardeningUnitTest {
     }
 
     @Test
+    @DisplayName("SigningIntentService must sign UTF-8 bytes of payloadBase64Url to match KILLAgent v1.0.2 JWS-style contract")
+    void signingIntentServiceMatchesKillAgentBase64UrlSignatureContract() throws Exception {
+        SigningIntentService service = new SigningIntentService();
+        SigningIntentPayload payload = new SigningIntentPayload(
+                UUID.randomUUID(),
+                "SIGN_AUTH_CHALLENGE",
+                null,
+                "a".repeat(64),
+                "Autenticacion Zero Trust",
+                "SIGNER",
+                "23837036",
+                Instant.now().plusSeconds(300).toString()
+        );
+
+        SignedIntentEnvelope envelope = service.signIntent(payload);
+        byte[] decodedPub = Base64.getDecoder().decode(service.getPublicKeyBase64());
+        var kf = java.security.KeyFactory.getInstance("Ed25519");
+        var pubKey = kf.generatePublic(new java.security.spec.X509EncodedKeySpec(decodedPub));
+        byte[] sigBytes = Base64.getUrlDecoder().decode(envelope.signatureBase64Url());
+
+        var verifierB64Url = java.security.Signature.getInstance("Ed25519");
+        verifierB64Url.initVerify(pubKey);
+        verifierB64Url.update(envelope.payloadBase64Url().getBytes(StandardCharsets.UTF_8));
+        assertThat(verifierB64Url.verify(sigBytes)).isTrue();
+
+        var verifierRawJson = java.security.Signature.getInstance("Ed25519");
+        verifierRawJson.initVerify(pubKey);
+        verifierRawJson.update(Base64.getUrlDecoder().decode(envelope.payloadBase64Url()));
+        assertThat(verifierRawJson.verify(sigBytes)).isFalse();
+    }
+
+    @Test
     @DisplayName("PkiRevocationValidator fail-closed must reject unreachable OCSP/CRL certificates")
     void pkiRevocationValidatorFailClosedBehavior() throws Exception {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");

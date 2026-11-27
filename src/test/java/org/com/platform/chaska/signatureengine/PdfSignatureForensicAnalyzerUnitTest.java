@@ -1,13 +1,23 @@
 package org.com.platform.chaska.signatureengine;
 
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSArray;
+import org.apache.pdfbox.cos.COSDictionary;
+import org.apache.pdfbox.cos.COSInteger;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.PDResources;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationFreeText;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationRubberStamp;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceDictionary;
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceStream;
 import org.apache.pdfbox.pdmodel.interactive.digitalsignature.PDSignature;
 import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm;
 import org.apache.pdfbox.pdmodel.interactive.form.PDSignatureField;
@@ -96,18 +106,17 @@ class PdfSignatureForensicAnalyzerUnitTest {
                 signed1,
                 List.of(cert1),
                 List.of("ocsp-der-placeholder".getBytes(StandardCharsets.UTF_8)),
-                List.of("crl-der-placeholder".getBytes(StandardCharsets.UTF_8))
-        );
+                List.of("crl-der-placeholder".getBytes(StandardCharsets.UTF_8)));
 
-        // Signature 2: incremental ETSI.CAdES.detached + TSA + /DSS on top of signed1/ltvPdf1
+        // Signature 2: incremental ETSI.CAdES.detached + TSA + /DSS on top of
+        // signed1/ltvPdf1
         byte[] signed2 = signPdfIncrementallyCades(ltvPdf1, cert2, kp2.getPrivate(), tsaCert, tsaKp.getPrivate(),
                 "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 270f, 120f);
         byte[] ltvPdf2 = stampAdapter.embedDssValidationInformation(
                 signed2,
                 List.of(cert2),
                 List.of("ocsp-der-sig2".getBytes(StandardCharsets.UTF_8)),
-                List.of()
-        );
+                List.of());
 
         PdfForensicAnalysisReport report = analyzer.analyze(ltvPdf2);
         assertThat(report.embeddedSignatures()).hasSize(2);
@@ -144,8 +153,7 @@ class PdfSignatureForensicAnalyzerUnitTest {
         // Visual stamp prints a completely different name and DNI than realCert
         byte[] mismatchedPdf = signPdfIncrementallyCades(
                 basePdf, realCert, kp.getPrivate(), null, null,
-                "Impostor Desconocido", "99887766", SignatureRole.APPROVER, 42f, 120f
-        );
+                "Impostor Desconocido", "99887766", SignatureRole.APPROVER, 42f, 120f);
 
         PdfForensicAnalysisReport report = analyzer.analyze(mismatchedPdf);
         assertThat(report.embeddedSignatures()).hasSize(1);
@@ -166,8 +174,7 @@ class PdfSignatureForensicAnalyzerUnitTest {
 
         byte[] signedPdf = signPdfIncrementallyCades(
                 basePdf, cert, kp.getPrivate(), null, null,
-                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f
-        );
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
 
         // Append a fake FreeText annotation claiming to be digitally signed
         byte[] forgedPdf;
@@ -195,7 +202,8 @@ class PdfSignatureForensicAnalyzerUnitTest {
         byte[] forgedPdf;
         try (PDDocument doc = Loader.loadPDF(basePdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             PDPage page = doc.getPage(0);
-            try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true)) {
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND,
+                    true)) {
                 cs.beginText();
                 cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD), 10);
                 cs.newLineAtOffset(72, 500);
@@ -233,14 +241,14 @@ class PdfSignatureForensicAnalyzerUnitTest {
 
         byte[] signedPdf = signPdfIncrementallyCades(
                 basePdf, cert, kp.getPrivate(), null, null,
-                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f
-        );
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
 
         // Append an unauthorized incremental page content update after signature
         byte[] shadowUpdatedPdf;
         try (PDDocument doc = Loader.loadPDF(signedPdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             PDPage page = doc.getPage(0);
-            try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true)) {
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND,
+                    true)) {
                 cs.beginText();
                 cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
                 cs.newLineAtOffset(72, 620);
@@ -259,6 +267,89 @@ class PdfSignatureForensicAnalyzerUnitTest {
                 .contains("SHADOW_POST_SIGNATURE_UPDATE");
     }
 
+    @Test
+    @DisplayName("Should detect A2/A3 raster-image /Stamp annotation without any text or linked /Sig")
+    void shouldDetectRasterImageStampAnnotationWithoutLinkedSig() throws Exception {
+        byte[] basePdf = createBasePdf("Documento con sello rasterizado sin texto");
+        java.awt.image.BufferedImage stampImg = new java.awt.image.BufferedImage(16, 16,
+                java.awt.image.BufferedImage.TYPE_INT_RGB);
+
+        byte[] unsignedRasterPdf;
+        try (PDDocument doc = Loader.loadPDF(basePdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = doc.getPage(0);
+            PDImageXObject pdImage = LosslessFactory.createFromImage(doc, stampImg);
+            PDAppearanceStream apStream = new PDAppearanceStream(doc);
+            apStream.setBBox(new PDRectangle(0, 0, 120, 40));
+            apStream.setResources(new PDResources());
+            try (PDPageContentStream cs = new PDPageContentStream(doc, apStream)) {
+                cs.drawImage(pdImage, 0, 0, 120, 40);
+            }
+            PDAppearanceDictionary apDict = new PDAppearanceDictionary();
+            apDict.setNormalAppearance(apStream);
+
+            PDAnnotationRubberStamp stampAnnot = new PDAnnotationRubberStamp();
+            stampAnnot.setRectangle(new PDRectangle(200, 150, 120, 40));
+            stampAnnot.setAppearance(apDict);
+            page.getAnnotations().add(stampAnnot);
+            doc.save(baos);
+            unsignedRasterPdf = baos.toByteArray();
+        }
+
+        PdfForensicAnalysisReport report = analyzer.analyze(unsignedRasterPdf);
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("A3_UNSIGNED_VISUAL_FORGERY");
+    }
+
+    @Test
+    @DisplayName("Should detect DOCMDP_CERTIFICATION_VIOLATION when a P=1 certified document is incrementally mutated")
+    void shouldDetectDocMdpCertificationViolationWhenP1IsMutated() throws Exception {
+        byte[] basePdf = createBasePdf("Resolucion certificada con DocMDP P=1");
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                basePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        byte[] mutatedCertifiedPdf;
+        try (PDDocument doc = Loader.loadPDF(signedPdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            COSDictionary sigDict = doc.getSignatureDictionaries().get(0).getCOSObject();
+            COSDictionary transformParams = new COSDictionary();
+            transformParams.setItem(COSName.getPDFName("P"), COSInteger.ONE);
+            COSDictionary refDict = new COSDictionary();
+            refDict.setItem(COSName.getPDFName("Type"), COSName.getPDFName("SigRef"));
+            refDict.setItem(COSName.getPDFName("TransformMethod"), COSName.getPDFName("DocMDP"));
+            refDict.setItem(COSName.getPDFName("TransformParams"), transformParams);
+            COSArray refArray = new COSArray();
+            refArray.add(refDict);
+            sigDict.setItem(COSName.getPDFName("Reference"), refArray);
+
+            COSDictionary perms = new COSDictionary();
+            perms.setItem(COSName.getPDFName("DocMDP"), sigDict);
+            doc.getDocumentCatalog().getCOSObject().setItem(COSName.getPDFName("Perms"), perms);
+
+            PDPage page = doc.getPage(0);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND,
+                    true)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                cs.newLineAtOffset(72, 600);
+                cs.showText("Cambio prohibido bajo DocMDP P=1");
+                cs.endText();
+            }
+            doc.saveIncremental(baos);
+            mutatedCertifiedPdf = baos.toByteArray();
+        }
+
+        PdfForensicAnalysisReport report = analyzer.analyze(mutatedCertifiedPdf);
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("DOCMDP_CERTIFICATION_VIOLATION");
+    }
+
     private byte[] signPdfIncrementallyCades(
             byte[] pdfBytes,
             X509Certificate signerCert,
@@ -269,15 +360,14 @@ class PdfSignatureForensicAnalyzerUnitTest {
             String signerDni,
             SignatureRole role,
             float x,
-            float y
-    ) throws Exception {
+            float y) throws Exception {
         String docSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pdfBytes));
         PdfStampRequest request = new PdfStampRequest(
                 pdfBytes, 1, x, y, 200f, 65f, role,
                 signerFullName, signerDni, signerCert.getSerialNumber().toString(16).toUpperCase(),
-                docSha, LocalDateTime.of(2026, 11, 25, 18, 0, 0), "RFC3161/Test"
-        );
-        PreparedPadesSignature prepared = stampAdapter.prepareEmbeddedPadesSignature(request, UUID.randomUUID(), signerCert);
+                docSha, LocalDateTime.of(2026, 11, 25, 18, 0, 0), "RFC3161/Test");
+        PreparedPadesSignature prepared = stampAdapter.prepareEmbeddedPadesSignature(request, UUID.randomUUID(),
+                signerCert);
         try {
             Signature sig = Signature.getInstance("SHA256withRSA");
             sig.initSign(signerPrivateKey);
@@ -288,11 +378,12 @@ class PdfSignatureForensicAnalyzerUnitTest {
             if (tsaCert != null && tsaPrivateKey != null) {
                 byte[] encryptedDigestHash = MessageDigest.getInstance("SHA-256").digest(rawSig);
                 TimeStampTokenGenerator tokenGen = new TimeStampTokenGenerator(
-                        new JcaSignerInfoGeneratorBuilder(new JcaDigestCalculatorProviderBuilder().setProvider("BC").build())
-                                .build(new JcaContentSignerBuilder("SHA256withRSA").setProvider("BC").build(tsaPrivateKey), tsaCert),
+                        new JcaSignerInfoGeneratorBuilder(
+                                new JcaDigestCalculatorProviderBuilder().setProvider("BC").build())
+                                .build(new JcaContentSignerBuilder("SHA256withRSA").setProvider("BC")
+                                        .build(tsaPrivateKey), tsaCert),
                         new BcDigestCalculatorProvider().get(new AlgorithmIdentifier(TSPAlgorithms.SHA256)),
-                        new ASN1ObjectIdentifier("1.2.3.4.5.6")
-                );
+                        new ASN1ObjectIdentifier("1.2.3.4.5.6"));
                 tokenGen.addCertificates(new JcaCertStore(List.of(tsaCert)));
                 TimeStampRequestGenerator reqGen = new TimeStampRequestGenerator();
                 reqGen.setCertReq(true);
@@ -314,11 +405,11 @@ class PdfSignatureForensicAnalyzerUnitTest {
         X500Name dn = new X500Name(subjectDn);
         JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
                 dn, BigInteger.valueOf(now + (isTsa ? 99 : 1)),
-                new Date(now - 60_000L), new Date(now + 86_400_000L), dn, kp.getPublic()
-        );
+                new Date(now - 60_000L), new Date(now + 86_400_000L), dn, kp.getPublic());
         builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
         if (isTsa) {
-            builder.addExtension(Extension.extendedKeyUsage, true, new ExtendedKeyUsage(KeyPurposeId.id_kp_timeStamping));
+            builder.addExtension(Extension.extendedKeyUsage, true,
+                    new ExtendedKeyUsage(KeyPurposeId.id_kp_timeStamping));
         }
         ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").setProvider("BC").build(kp.getPrivate());
         return new JcaX509CertificateConverter().setProvider("BC").getCertificate(builder.build(signer));
