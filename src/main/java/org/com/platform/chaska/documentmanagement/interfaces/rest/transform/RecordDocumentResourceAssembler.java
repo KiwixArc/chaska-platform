@@ -7,9 +7,11 @@ import org.com.platform.chaska.documentmanagement.domain.model.entities.Document
 import org.com.platform.chaska.documentmanagement.domain.model.entities.DocumentVersion;
 import org.com.platform.chaska.documentmanagement.domain.model.entities.RecordRelationship;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentLifecycleState;
+import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentTraceabilityEvent;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.StorageHealthStatus;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.StorageIntegrityReport;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.DocumentMetadataResource;
+import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.DocumentTraceabilityEventResource;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.DocumentVersionResource;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.RecordDocumentResource;
 import org.com.platform.chaska.documentmanagement.interfaces.rest.resources.RecordRelationshipResource;
@@ -164,6 +166,28 @@ public final class RecordDocumentResourceAssembler {
                 status.versioningEnabled(),
                 status.configuredRetentionMode(),
                 status.message()
+        );
+    }
+
+    public static DocumentTraceabilityEventResource toTraceabilityEventResource(DocumentTraceabilityEvent event) {
+        return new DocumentTraceabilityEventResource(
+                event.logId(),
+                event.timestamp(),
+                event.eventTypeCode(),
+                event.eventTypeName(),
+                event.category(),
+                event.severity(),
+                event.actorId(),
+                event.actorDisplayName(),
+                event.ipAddress(),
+                event.outcome(),
+                event.actionPayload(),
+                event.resourceType(),
+                event.resourceId(),
+                event.fileHash(),
+                event.rowSignature(),
+                event.previousRowSignature(),
+                event.chainVerified()
         );
     }
 }

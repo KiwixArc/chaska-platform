@@ -61,6 +61,13 @@ public class AuthenticationChallenge {
     @Column(name = "is_consumed", nullable = false)
     private Boolean isConsumed;
 
+    @Transient
+    private String expectedDni;
+
+    public void attachExpectedDni(String expectedDni) {
+        this.expectedDni = expectedDni;
+    }
+
     public static AuthenticationChallenge issueNewChallenge(UUID accountId, String username, long ttlSeconds) {
         Objects.requireNonNull(accountId, "Account ID must not be null");
         if (username == null || username.isBlank()) {

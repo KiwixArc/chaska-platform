@@ -58,10 +58,21 @@ public final class AccountResourceAssembler {
             String token,
             CompleteAccountOnboardingResource resource
     ) {
+        return toCommandFromResource(token, resource, null);
+    }
+
+    public static CompleteAccountOnboardingCommand toCommandFromResource(
+            String token,
+            CompleteAccountOnboardingResource resource,
+            String clientIpAddress
+    ) {
         return new CompleteAccountOnboardingCommand(
                 token,
                 resource.username(),
-                resource.password()
+                resource.password(),
+                Boolean.TRUE.equals(resource.acceptedDataPrivacyConsent()),
+                resource.resolvedConsentVersion(),
+                clientIpAddress
         );
     }
 

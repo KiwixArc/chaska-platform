@@ -13,10 +13,13 @@ import org.bouncycastle.asn1.cms.Attribute;
 import org.bouncycastle.asn1.cms.ContentInfo;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.AccessDescription;
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
+import org.bouncycastle.asn1.x509.AuthorityInformationAccess;
 import org.bouncycastle.asn1.x509.BasicConstraints;
 import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
 import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.bouncycastle.cert.X509CertificateHolder;
 import org.bouncycastle.cert.jcajce.JcaCertStore;
@@ -274,6 +277,79 @@ class PdfBoxSignatureStampRendererAdapterUnitTest {
                 assertThat(embeddedToken.getTimeStampInfo().getMessageImprintDigest())
                         .isEqualTo(MessageDigest.getInstance("SHA-256").digest(signerInfo.getSignature()));
             }
+        }
+    }
+
+    @Test
+    @DisplayName("Should resolve CA chain via HTTP AIA caIssuers and embed /DSS dictionary for PAdES-BASELINE-LT")
+    void shouldResolveChainViaAiaAndEmbedDssDictionary() throws Exception {
+        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+            Security.addProvider(new BouncyCastleProvider());
+        }
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair rootKp = kpg.generateKeyPair();
+        KeyPair leafKp = kpg.generateKeyPair();
+
+        long now = System.currentTimeMillis();
+        X500Name rootDn = new X500Name("CN=Chasca Lab Root CA, O=Chasca Lab, C=PE");
+        X500Name leafDn = new X500Name("CN=LAB SIGNER, SERIALNUMBER=DNI88888888, C=PE");
+        X509Certificate rootCert = issueCert(rootDn, rootDn, rootKp.getPublic(), rootKp.getPrivate(), now + 10, true, false);
+        byte[] rootDer = rootCert.getEncoded();
+
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0
+        );
+        int port = server.getAddress().getPort();
+        server.createContext("/ca/root.crt", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/pkix-cert");
+            exchange.sendResponseHeaders(200, rootDer.length);
+            exchange.getResponseBody().write(rootDer);
+            exchange.close();
+        });
+        server.start();
+        try {
+            JcaX509v3CertificateBuilder leafBuilder = new JcaX509v3CertificateBuilder(
+                    rootDn, BigInteger.valueOf(now + 11), new Date(now - 60_000L), new Date(now + 86_400_000L), leafDn, leafKp.getPublic()
+            );
+            AuthorityInformationAccess aia = new AuthorityInformationAccess(
+                    new AccessDescription(
+                            AccessDescription.id_ad_caIssuers,
+                            new GeneralName(GeneralName.uniformResourceIdentifier, "http://127.0.0.1:" + port + "/ca/root.crt")
+                    )
+            );
+            leafBuilder.addExtension(Extension.authorityInfoAccess, false, aia);
+            ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").setProvider("BC").build(rootKp.getPrivate());
+            X509Certificate leafCert = new JcaX509CertificateConverter().setProvider("BC").getCertificate(leafBuilder.build(signer));
+
+            List<X509Certificate> resolvedChain = adapter.resolveCertificateChain(leafCert);
+            assertThat(resolvedChain).hasSize(2);
+
+            byte[] originalPdf = createSimplePdf();
+            PdfStampRequest request = new PdfStampRequest(
+                    originalPdf, 1, 42.0f, 120.0f, 210.0f, 68.0f, SignatureRole.APPROVER,
+                    "Lab Signer", "88888888", leafCert.getSerialNumber().toString(16).toUpperCase(),
+                    sha256Hex(originalPdf), LocalDateTime.now(), "RFC3161/Chasca"
+            );
+            PreparedPadesSignature prepared = adapter.prepareEmbeddedPadesSignature(request, UUID.randomUUID(), leafCert);
+            Signature rsaSig = Signature.getInstance("NONEwithRSA");
+            rsaSig.initSign(leafKp.getPrivate());
+            rsaSig.update(buildSha256DigestInfo(HexFormat.of().parseHex(prepared.byteRangeSha256())));
+            byte[] cms = adapter.buildCmsSignedData(leafCert, rsaSig.sign(), null, prepared.signedAttrsDer(), resolvedChain);
+            byte[] signedPdf = prepared.completeWithCmsSignature(cms);
+            byte[] ltPdf = adapter.embedDssValidationInformation(signedPdf, resolvedChain, List.of(), List.of(new byte[]{0x30, 0x00}));
+
+            try (PDDocument verifyDoc = Loader.loadPDF(ltPdf)) {
+                var catalog = verifyDoc.getDocumentCatalog().getCOSObject();
+                var dss = catalog.getCOSDictionary(org.apache.pdfbox.cos.COSName.getPDFName("DSS"));
+                assertThat(dss).isNotNull();
+                assertThat(dss.getCOSArray(org.apache.pdfbox.cos.COSName.getPDFName("Certs"))).isNotNull();
+                assertThat(dss.getCOSArray(org.apache.pdfbox.cos.COSName.getPDFName("Certs")).size()).isEqualTo(2);
+                assertThat(dss.getCOSDictionary(org.apache.pdfbox.cos.COSName.getPDFName("VRI"))).isNotNull();
+            }
+        } finally {
+            server.stop(0);
         }
     }
 

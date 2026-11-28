@@ -201,7 +201,7 @@ class ImmutableAuditLogUnitTest {
         }
 
         @Test
-        @DisplayName("Should escape pipe delimiters in canonical records to prevent field-boundary collision")
+        @DisplayName("Should serialize v3 canonical records with UTF-8 length-prefixed framing to prevent delimiter spoofing")
         void shouldEscapeDelimitersInCanonicalRecord() {
             // Given
             RowSignatureEngine engine = new RowSignatureEngine();
@@ -219,8 +219,73 @@ class ImmutableAuditLogUnitTest {
             );
 
             // Then
-            assertThat(canonicalInjected).contains("title\\|USER\\|other-id");
+            assertThat(canonicalInjected)
+                    .startsWith("v3|")
+                    .contains("|19:title|USER|other-id|")
+                    .contains("|5:doc-1|0:|");
+            assertThat(canonicalLegit)
+                    .startsWith("v3|")
+                    .contains("|5:title|");
             assertThat(canonicalInjected).isNotEqualTo(canonicalLegit);
+        }
+
+        @Test
+        @DisplayName("Should prevent boundary collisions when adjacent fields swap characters")
+        void shouldPreventFieldBoundaryCollisionAcrossAdjacentFields() {
+            // Given
+            RowSignatureEngine engine = new RowSignatureEngine();
+            LocalDateTime ts = LocalDateTime.of(2026, 11, 17, 15, 0, 0);
+            UUID actor = UUID.randomUUID();
+
+            // Case 1: eventTypeCode + actionPayload ("ab", "c") vs ("a", "bc")
+            String typePayloadA = engine.buildCanonicalRecord(
+                    ts, actor, "10.0.0.1", "ab", "c", ResourceType.DOCUMENT, "doc-1", "", GENESIS_HASH
+            );
+            String typePayloadB = engine.buildCanonicalRecord(
+                    ts, actor, "10.0.0.1", "a", "bc", ResourceType.DOCUMENT, "doc-1", "", GENESIS_HASH
+            );
+
+            assertThat(typePayloadA).isNotEqualTo(typePayloadB);
+            assertThat(engine.calculateSignature(TEST_HMAC_SECRET, typePayloadA))
+                    .isNotEqualTo(engine.calculateSignature(TEST_HMAC_SECRET, typePayloadB));
+
+            // Case 2: actionPayload + resourceId ("ab", "c") vs ("a", "bc")
+            String payloadResourceA = engine.buildCanonicalRecord(
+                    ts, actor, "10.0.0.1", "DOC_VIEWED", "ab", ResourceType.DOCUMENT, "c", "", GENESIS_HASH
+            );
+            String payloadResourceB = engine.buildCanonicalRecord(
+                    ts, actor, "10.0.0.1", "DOC_VIEWED", "a", ResourceType.DOCUMENT, "bc", "", GENESIS_HASH
+            );
+
+            assertThat(payloadResourceA).isNotEqualTo(payloadResourceB);
+            assertThat(engine.calculateSignature(TEST_HMAC_SECRET, payloadResourceA))
+                    .isNotEqualTo(engine.calculateSignature(TEST_HMAC_SECRET, payloadResourceB));
+        }
+
+        @Test
+        @DisplayName("Should detect post-hoc whitespace malleability when trailing space is appended to actionPayload")
+        void shouldDetectWhitespaceMalleabilityViaTrailingSpace() {
+            // Given
+            ImmutableAuditLog logEntry = ImmutableAuditLog.constructEntityFromCommand(
+                    new AuditEventCommand(
+                            UUID.randomUUID(),
+                            "172.16.0.10",
+                            EventType.DOCUMENT_DOWNLOADED,
+                            "Downloaded expedient",
+                            ResourceType.DOCUMENT,
+                            "doc-123",
+                            null,
+                            GENESIS_HASH
+                    ),
+                    TEST_HMAC_SECRET
+            );
+            assertThat(logEntry.verifyLogIntegrity(TEST_HMAC_SECRET)).isTrue();
+
+            // When: Simulate DBA appending trailing whitespace to actionPayload
+            ReflectionTestUtils.setField(logEntry, "actionPayload", "Downloaded expedient ");
+
+            // Then: v3 length-prefixed framing preserves exact bytes and rejects whitespace padding
+            assertThat(logEntry.verifyLogIntegrity(TEST_HMAC_SECRET)).isFalse();
         }
 
         @Test

@@ -49,6 +49,26 @@ public class AuditTrailContextFacade {
     ) {
     }
 
+    public record DocumentTraceabilityLogEntry(
+            Long logId,
+            LocalDateTime timestamp,
+            String eventTypeCode,
+            String eventTypeName,
+            String category,
+            String severity,
+            UUID actorId,
+            String ipAddress,
+            String outcome,
+            String actionPayload,
+            String resourceType,
+            String resourceId,
+            String fileHash,
+            String rowSignature,
+            String previousRowSignature,
+            boolean chainVerified
+    ) {
+    }
+
     private final ImmutableAuditLogRepository immutableAuditLogRepository;
     private final AuditEventTypeRepository auditEventTypeRepository;
     private final AuditQueueProducer auditQueueProducer;
@@ -503,6 +523,64 @@ public class AuditTrailContextFacade {
             }
         }
         return foundAnyVersion;
+    }
+
+    /**
+     * Queries immutable audit logs matching any of the supplied {@code resourceIds} (e.g. documentId,
+     * versionIds, slotIds) ordered from newest to oldest, verifying HMAC and chain linkage per entry.
+     */
+    @Transactional(readOnly = true)
+    public List<DocumentTraceabilityLogEntry> findLogsByResourceIds(List<String> resourceIds, int limit) {
+        if (resourceIds == null || resourceIds.isEmpty()) {
+            return List.of();
+        }
+        if (auditQueueProducer != null) {
+            auditQueueProducer.flush();
+        }
+        List<String> sanitizedIds = resourceIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .map(String::trim)
+                .distinct()
+                .toList();
+        if (sanitizedIds.isEmpty()) {
+            return List.of();
+        }
+        int safeLimit = Math.max(1, Math.min(limit, 1000));
+        return immutableAuditLogRepository
+                .findByResourceIdInOrderByEventTimestampDescLogIdDesc(sanitizedIds)
+                .stream()
+                .sorted(Comparator.comparing(ImmutableAuditLog::getEventTimestamp, Comparator.nullsLast(Comparator.reverseOrder()))
+                        .thenComparing(ImmutableAuditLog::getLogId, Comparator.nullsLast(Comparator.reverseOrder())))
+                .limit(safeLimit)
+                .map(entry -> {
+                    boolean hmacValid = entry.verifyLogIntegrity(auditHmacSecret);
+                    boolean prevValid = verifyPreviousLink(entry);
+                    String eventTypeName = entry.getEventType() != null && entry.getEventType().getName() != null
+                            ? entry.getEventType().getName()
+                            : entry.getEventTypeCode();
+                    String severity = entry.getEventType() != null && entry.getEventType().getSeverity() != null
+                            ? entry.getEventType().getSeverity()
+                            : "INFO";
+                    return new DocumentTraceabilityLogEntry(
+                            entry.getLogId(),
+                            entry.getEventTimestamp(),
+                            entry.getEventTypeCode(),
+                            eventTypeName,
+                            entry.getCategory(),
+                            severity,
+                            entry.getActorId(),
+                            entry.getIpAddress(),
+                            entry.getOutcome(),
+                            entry.getActionPayload(),
+                            entry.getResourceType() != null ? entry.getResourceType().name() : null,
+                            entry.getResourceId(),
+                            entry.getFileHash(),
+                            entry.getRowSignature(),
+                            entry.getPreviousRowSignature(),
+                            hmacValid && prevValid
+                    );
+                })
+                .toList();
     }
 
     private boolean verifyPreviousLink(ImmutableAuditLog logEntry) {

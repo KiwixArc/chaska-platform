@@ -1,6 +1,7 @@
 package org.com.platform.chaska.iam.interfaces.rest.resources;
 
 import io.swagger.v3.oas.annotations.media.Schema;
+import org.com.platform.chaska.shared.domain.model.valueobjects.SignedIntentEnvelope;
 
 import java.time.LocalDateTime;
 import java.util.UUID;
@@ -18,7 +19,13 @@ public record AuthenticationChallengeResource(
         String nonce,
 
         @Schema(description = "Timestamp when this challenge Nonce expires", example = "2026-10-31T19:15:00")
-        LocalDateTime expiresAt
+        LocalDateTime expiresAt,
+
+        @Schema(description = "Ed25519-signed Zero Trust intent envelope authenticating this challenge for KILLAgent", nullable = true)
+        SignedIntentEnvelope signingIntent
 ) {
+    public AuthenticationChallengeResource(UUID challengeId, String username, String nonce, LocalDateTime expiresAt) {
+        this(challengeId, username, nonce, expiresAt, null);
+    }
 }
 

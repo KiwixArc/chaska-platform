@@ -180,7 +180,8 @@ public class ImmutableAuditLog {
 
     /**
      * Verifies that this log entry has not been tampered with by recalculating its HMAC-SHA256 signature.
-     * Supports both delimiter-escaped canonical strings (v2) and pre-existing legacy rows (v1).
+     * Supports length-prefixed UTF-8 framing (v3), delimiter-escaped canonical strings (v2), and
+     * pre-existing legacy rows (v1).
      */
     public boolean verifyLogIntegrity(String secretKey) {
         if (this.rowSignature == null || this.rowSignature.isBlank()) {
@@ -188,6 +189,20 @@ public class ImmutableAuditLog {
         }
         String canonicalRecord = toCanonicalRecord();
         if (SIGNATURE_ENGINE.verifySignature(secretKey, canonicalRecord, this.rowSignature)) {
+            return true;
+        }
+        String escapedV2Record = SIGNATURE_ENGINE.buildEscapedV2CanonicalRecord(
+                this.eventTimestamp,
+                this.actorId,
+                this.ipAddress,
+                getEventTypeCode(),
+                this.actionPayload,
+                this.resourceType,
+                this.resourceId,
+                this.fileHash,
+                this.previousRowSignature
+        );
+        if (SIGNATURE_ENGINE.verifySignature(secretKey, escapedV2Record, this.rowSignature)) {
             return true;
         }
         String legacyRecord = SIGNATURE_ENGINE.buildLegacyCanonicalRecord(

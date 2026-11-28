@@ -23,22 +23,25 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Spring Security 6 configuration enforcing stateless Zero Trust architecture (NIST SP 800-207).
- * Allows public access to Swagger documentation and authentication endpoints, while strictly
- * requiring Bearer JWT / mTLS authentication and role authorization on all other platform APIs.
+ * Spring Security 6 configuration enforcing stateless Zero Trust architecture
+ * (NIST SP 800-207).
+ * Allows public access to Swagger documentation and authentication endpoints,
+ * while strictly
+ * requiring Bearer JWT / mTLS authentication and role authorization on all
+ * other platform APIs.
  */
 @Configuration
 @EnableMethodSecurity
 public class WebSecurityConfiguration {
 
-    private final ZeroTrustSecurityFilter zeroTrustSecurityFilter;
+        private final ZeroTrustSecurityFilter zeroTrustSecurityFilter;
 
-    @Value("${security.cors.allowed-origins:http://localhost:*,http://127.0.0.1:*,https://*.sslip.io,https://*.pages.dev,https://*.chasca.ong.pe,https://*.chasca.ngo}")
-    private String allowedCorsOrigins;
+        @Value("${security.cors.allowed-origins:http://localhost:*,http://127.0.0.1:*,https://*.sslip.io,https://*.pages.dev,https://*.chasca.ong.pe,https://*.chasca.ngo}")
+        private String allowedCorsOrigins;
 
-    public WebSecurityConfiguration(ZeroTrustSecurityFilter zeroTrustSecurityFilter) {
-        this.zeroTrustSecurityFilter = zeroTrustSecurityFilter;
-    }
+        public WebSecurityConfiguration(ZeroTrustSecurityFilter zeroTrustSecurityFilter) {
+                this.zeroTrustSecurityFilter = zeroTrustSecurityFilter;
+        }
 
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
@@ -65,7 +68,8 @@ public class WebSecurityConfiguration {
                 "Content-Disposition",
                 "X-Content-SHA256",
                 "ETag",
-                "X-Correlation-Id"
+                "X-Correlation-Id",
+                "Server-Timing"
         ));
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);
@@ -75,46 +79,47 @@ public class WebSecurityConfiguration {
         return source;
     }
 
-    @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
-        http.cors(Customizer.withDefaults())
-                .csrf(AbstractHttpConfigurer::disable)
-                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(authorize -> authorize
-                        .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .requestMatchers(
-                                "/v3/api-docs/**",
-                                "/swagger-ui/**",
-                                "/swagger-ui.html",
-                                "/api/v1/health",
-                                "/api/v1/authentication/challenges",
-                                "/api/v1/authentication/sign-in"
-                        ).permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/accounts/onboarding-invitations/*").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/v1/accounts/onboarding-invitations/*/complete").permitAll()
-                        .anyRequest().authenticated()
-                )
-                .exceptionHandling(exceptions -> exceptions
-                        .authenticationEntryPoint((request, response, authException) -> {
-                            response.setStatus(HttpStatus.UNAUTHORIZED.value());
-                            response.setCharacterEncoding("UTF-8");
-                            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                            response.getWriter().write(String.format(
-                                    "{\"status\":401,\"userMessage\":\"Acceso no autorizado. Se requiere un token Bearer JWT válido o certificado DNIe 3.0.\",\"timestamp\":\"%s\",\"details\":{\"error\":\"UNAUTHORIZED\"}}",
-                                    LocalDateTime.now()
-                            ));
-                        })
-                        .accessDeniedHandler((request, response, accessDeniedException) -> {
-                            response.setStatus(HttpStatus.FORBIDDEN.value());
-                            response.setCharacterEncoding("UTF-8");
-                            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                            response.getWriter().write(String.format(
-                                    "{\"status\":403,\"userMessage\":\"Acceso denegado. No posee los roles o permisos de perfil necesarios para realizar esta operación.\",\"timestamp\":\"%s\",\"details\":{\"error\":\"FORBIDDEN\"}}",
-                                    LocalDateTime.now()
-                            ));
-                        })
-                )
-                .addFilterBefore(zeroTrustSecurityFilter, UsernamePasswordAuthenticationFilter.class);
-        return http.build();
-    }
+        @Bean
+        public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+                http.cors(Customizer.withDefaults())
+                                .csrf(AbstractHttpConfigurer::disable)
+                                .sessionManagement(session -> session
+                                                .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                                .authorizeHttpRequests(authorize -> authorize
+                                                .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+                                                .requestMatchers(
+                                                                "/v3/api-docs/**",
+                                                                "/swagger-ui/**",
+                                                                "/swagger-ui.html",
+                                                                "/api/v1/health",
+                                                                "/api/v1/authentication/challenges",
+                                                                "/api/v1/authentication/sign-in")
+                                                .permitAll()
+                                                .requestMatchers(HttpMethod.GET,
+                                                                "/api/v1/accounts/onboarding-invitations/*")
+                                                .permitAll()
+                                                .requestMatchers(HttpMethod.POST,
+                                                                "/api/v1/accounts/onboarding-invitations/*/complete")
+                                                .permitAll()
+                                                .anyRequest().authenticated())
+                                .exceptionHandling(exceptions -> exceptions
+                                                .authenticationEntryPoint((request, response, authException) -> {
+                                                        response.setStatus(HttpStatus.UNAUTHORIZED.value());
+                                                        response.setCharacterEncoding("UTF-8");
+                                                        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+                                                        response.getWriter().write(String.format(
+                                                                        "{\"status\":401,\"userMessage\":\"Acceso no autorizado. Se requiere un token Bearer JWT válido o certificado DNIe 3.0.\",\"timestamp\":\"%s\",\"details\":{\"error\":\"UNAUTHORIZED\"}}",
+                                                                        LocalDateTime.now()));
+                                                })
+                                                .accessDeniedHandler((request, response, accessDeniedException) -> {
+                                                        response.setStatus(HttpStatus.FORBIDDEN.value());
+                                                        response.setCharacterEncoding("UTF-8");
+                                                        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+                                                        response.getWriter().write(String.format(
+                                                                        "{\"status\":403,\"userMessage\":\"Acceso denegado. No posee los roles o permisos de perfil necesarios para realizar esta operación.\",\"timestamp\":\"%s\",\"details\":{\"error\":\"FORBIDDEN\"}}",
+                                                                        LocalDateTime.now()));
+                                                }))
+                                .addFilterBefore(zeroTrustSecurityFilter, UsernamePasswordAuthenticationFilter.class);
+                return http.build();
+        }
 }

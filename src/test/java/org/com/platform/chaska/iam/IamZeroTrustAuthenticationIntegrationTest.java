@@ -9,7 +9,10 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
+import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
+import org.com.platform.chaska.iam.domain.model.valueobjects.ConsentType;
 import org.com.platform.chaska.iam.domain.model.valueobjects.RoleType;
+import org.com.platform.chaska.iam.domain.repositories.DataPrivacyConsentRepository;
 import org.com.platform.chaska.iam.infrastructure.authorization.jwt.JwtTokenProvider;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -61,6 +64,12 @@ class IamZeroTrustAuthenticationIntegrationTest {
 
     @Autowired
     private ImmutableAuditLogRepository immutableAuditLogRepository;
+
+    @Autowired
+    private AuditQueueProducer auditQueueProducer;
+
+    @Autowired
+    private DataPrivacyConsentRepository dataPrivacyConsentRepository;
 
     private String bootstrapAdminJwt;
 
@@ -206,10 +215,29 @@ class IamZeroTrustAuthenticationIntegrationTest {
                         .content(validChallengeRequest))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.nonce").isNotEmpty())
+                .andExpect(jsonPath("$.signingIntent.algorithm").value("Ed25519"))
+                .andExpect(jsonPath("$.signingIntent.keyId").value("chasca-backend-intent-v1"))
+                .andExpect(jsonPath("$.signingIntent.payloadBase64Url").isNotEmpty())
+                .andExpect(jsonPath("$.signingIntent.signatureBase64Url").isNotEmpty())
                 .andReturn();
 
         String issuedNonce = objectMapper.readTree(challengeResult.getResponse().getContentAsString())
                 .get("nonce").asText();
+
+        // Sandbox bypass tokens must be rejected by default (401 Unauthorized)
+        String sandboxBypassAttempt = """
+                {
+                  "nonce": "%s",
+                  "signedNonce": "SIGNED_NONCE_%s",
+                  "clientCertificatePem": "DNIE_CERT_DNI_47859201",
+                  "wsConnectionId": "wss-sandbox-attempt",
+                  "readerName": "Sandbox Simulator"
+                }
+                """.formatted(issuedNonce, issuedNonce);
+        mockMvc.perform(post("/api/v1/authentication/sign-in")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(sandboxBypassAttempt))
+                .andExpect(status().isUnauthorized());
 
         // =========================================================================
         // 6. Local Hardware Simulation: Sign Nonce with Real 2048-bit RSA DNIe 3.0 X.509 Certificate
@@ -444,21 +472,58 @@ class IamZeroTrustAuthenticationIntegrationTest {
                 .andExpect(jsonPath("$.fullName").value("María Elena Rojas Huamán"))
                 .andExpect(jsonPath("$.businessProfileName").value("Director General"));
 
-        // Public POST without JWT completes account creation with chosen username & password
+        // Onboarding without acceptedDataPrivacyConsent or with false must fail with 400 Bad Request
+        mockMvc.perform(post("/api/v1/accounts/onboarding-invitations/" + invitationToken + "/complete")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "username": "maria.rojas.new",
+                                  "password": "MyNewStrongPassword2026!"
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/api/v1/accounts/onboarding-invitations/" + invitationToken + "/complete")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "username": "maria.rojas.new",
+                                  "password": "MyNewStrongPassword2026!",
+                                  "acceptedDataPrivacyConsent": false
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+
+        // Public POST without JWT completes account creation when mandatory Law 29733 consent is granted
         String completeOnboardingJson = """
                 {
                   "username": "maria.rojas.new",
-                  "password": "MyNewStrongPassword2026!"
+                  "password": "MyNewStrongPassword2026!",
+                  "acceptedDataPrivacyConsent": true,
+                  "consentVersion": "LEY-29733-ARCO-v1.0"
                 }
                 """;
-        mockMvc.perform(post("/api/v1/accounts/onboarding-invitations/" + invitationToken + "/complete")
+        MvcResult completedOnboarding = mockMvc.perform(post("/api/v1/accounts/onboarding-invitations/" + invitationToken + "/complete")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(completeOnboardingJson))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.username").value("maria.rojas.new"))
                 .andExpect(jsonPath("$.documentNumber").value("71998877"))
                 .andExpect(jsonPath("$.accountId").isNotEmpty())
-                .andExpect(jsonPath("$.userId").isNotEmpty());
+                .andExpect(jsonPath("$.userId").isNotEmpty())
+                .andReturn();
+
+        UUID onboardedUserId = UUID.fromString(
+                objectMapper.readTree(completedOnboarding.getResponse().getContentAsString()).get("userId").asText()
+        );
+        var consents = dataPrivacyConsentRepository.findAllByUserId(onboardedUserId);
+        assertThat(consents)
+                .extracting(c -> c.getConsentType())
+                .contains(ConsentType.DATA_PROCESSING_NGO, ConsentType.ARCO_RIGHTS_ACKNOWLEDGMENT);
+
+        auditQueueProducer.flush();
+        assertThat(immutableAuditLogRepository.findByResourceIdOrderByEventTimestampDesc(onboardedUserId.toString()))
+                .anyMatch(log -> "DATA_PRIVACY_CONSENT_GRANTED".equals(log.getEventTypeCode()));
 
         // Consumed token must now show CONSUMED / valid=false and reject replay (409 Conflict)
         mockMvc.perform(get("/api/v1/accounts/onboarding-invitations/" + invitationToken))

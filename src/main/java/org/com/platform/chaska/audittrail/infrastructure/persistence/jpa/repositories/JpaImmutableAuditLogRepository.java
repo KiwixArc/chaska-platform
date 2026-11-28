@@ -4,6 +4,7 @@ import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAudit
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.stereotype.Repository;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,4 +17,6 @@ public interface JpaImmutableAuditLogRepository extends JpaRepository<ImmutableA
     List<ImmutableAuditLog> findByActorIdOrderByEventTimestampDesc(UUID actorId);
 
     List<ImmutableAuditLog> findByResourceIdOrderByEventTimestampDesc(String resourceId);
+
+    List<ImmutableAuditLog> findByResourceIdInOrderByEventTimestampDescLogIdDesc(Collection<String> resourceIds);
 }

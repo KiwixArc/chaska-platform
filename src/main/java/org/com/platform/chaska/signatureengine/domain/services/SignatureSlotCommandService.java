@@ -22,5 +22,11 @@ public interface SignatureSlotCommandService {
 
     PreparedSignatureDigestReport prepareSignatureDigest(UUID documentVersionId, UUID requestedSlotId);
 
+    PreparedSignatureDigestReport prepareSignatureDigest(
+            UUID documentVersionId,
+            UUID requestedSlotId,
+            String signerCertificatePem
+    );
+
     Optional<DigitalSignatureRecord> handle(RegisterDigitalSignatureCommand command);
 }

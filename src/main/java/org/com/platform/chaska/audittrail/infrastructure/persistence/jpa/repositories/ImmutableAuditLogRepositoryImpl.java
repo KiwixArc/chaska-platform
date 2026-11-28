@@ -5,6 +5,7 @@ import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogR
 import org.com.platform.chaska.shared.infrastructure.persistence.jpa.repositories.BaseJpaRepository;
 import org.springframework.stereotype.Repository;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -35,8 +36,18 @@ public class ImmutableAuditLogRepositoryImpl extends BaseJpaRepository<Immutable
     }
 
     @Override
+    public List<ImmutableAuditLog> findByResourceIdInOrderByEventTimestampDescLogIdDesc(Collection<String> resourceIds) {
+        return jpaImmutableAuditLogRepository.findByResourceIdInOrderByEventTimestampDescLogIdDesc(resourceIds);
+    }
+
+    @Override
     public List<ImmutableAuditLog> findAll() {
         return jpaImmutableAuditLogRepository.findAll();
+    }
+
+    @Override
+    public long count() {
+        return jpaImmutableAuditLogRepository.count();
     }
 
     @Override

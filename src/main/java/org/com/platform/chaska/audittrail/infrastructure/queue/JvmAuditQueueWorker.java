@@ -3,21 +3,29 @@ package org.com.platform.chaska.audittrail.infrastructure.queue;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.com.platform.chaska.audittrail.application.internal.outboundservices.storage.AuditAnchorStoragePort;
+import org.com.platform.chaska.audittrail.application.internal.outboundservices.tsa.AuditAnchorTsaPort;
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
 import org.com.platform.chaska.audittrail.domain.model.commands.AuditEventCommand;
 import org.com.platform.chaska.audittrail.domain.model.entities.AuditEventType;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditEventMessage;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.repositories.AuditEventTypeRepository;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
 import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +43,7 @@ import java.util.concurrent.locks.LockSupport;
 public class JvmAuditQueueWorker implements AuditQueueProducer {
 
     private static final int QUEUE_CAPACITY = 50_000;
+    private static final RowSignatureEngine SIGNATURE_ENGINE = new RowSignatureEngine();
 
     private final BlockingQueue<AuditEventMessage> queue = new LinkedBlockingQueue<>(QUEUE_CAPACITY);
     private final Map<String, AuditEventType> eventTypeCache = new ConcurrentHashMap<>();
@@ -45,6 +54,18 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
 
     @Value("${security.audit.hmac-secret:ChaskaZeroTrustHmacSecretKey2026!}")
     private String auditHmacSecret;
+
+    @Value("${security.audit.anchor-interval:100}")
+    private int anchorInterval = 100;
+
+    @Autowired(required = false)
+    private Environment environment;
+
+    @Autowired(required = false)
+    private AuditAnchorStoragePort auditAnchorStoragePort;
+
+    @Autowired(required = false)
+    private AuditAnchorTsaPort auditAnchorTsaPort;
 
     private volatile boolean running = true;
     private Thread workerThread;
@@ -75,6 +96,7 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
 
     @PostConstruct
     public void start() {
+        RowSignatureEngine.validateHmacSecretForEnvironment(environment, auditHmacSecret, "JvmAuditQueueWorker");
         this.workerThread = new Thread(this::consumeLoop, "chaska-audit-queue-worker");
         this.workerThread.setDaemon(true);
         this.workerThread.start();
@@ -92,6 +114,17 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
             processMessage(message);
         } else {
             LockSupport.unpark(this.workerThread);
+        }
+    }
+
+    @Override
+    public synchronized void recordSynchronous(AuditEventMessage message) {
+        if (message == null) {
+            return;
+        }
+        synchronized (RowSignatureEngine.AUDIT_CHAIN_LOCK) {
+            flush();
+            processMessage(message);
         }
     }
 
@@ -199,11 +232,59 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
                 auditHmacSecret
         );
 
-        immutableAuditLogRepository.save(logEntry);
+        ImmutableAuditLog saved = immutableAuditLogRepository.save(logEntry);
+
+        publishPeriodicAnchorIfDue(saved);
 
         if (Boolean.TRUE.equals(eventType.getTriggersImmediateAlert())) {
             log.warn("[SECURITY_ALERT] Audit event '{}' triggered immediate security alert! Actor: {}, IP: {}, Outcome: {}, CorrelationId: {}",
-                    eventType.getCode(), message.actorId(), message.ipAddress(), logEntry.getOutcome(), logEntry.getCorrelationId());
+                    eventType.getCode(), message.actorId(), message.ipAddress(), saved.getOutcome(), saved.getCorrelationId());
+        }
+    }
+
+    private void publishPeriodicAnchorIfDue(ImmutableAuditLog saved) {
+        if (auditAnchorStoragePort == null || saved == null || saved.getLogId() == null) {
+            return;
+        }
+        int effectiveInterval = anchorInterval > 0 ? anchorInterval : 100;
+        if (saved.getLogId() % effectiveInterval != 0) {
+            return;
+        }
+        try {
+            long count = immutableAuditLogRepository.count();
+            String timestampUtc = Instant.now().toString();
+            String payload = RowSignatureEngine.buildAnchorCanonicalPayload(
+                    saved.getLogId(),
+                    count,
+                    saved.getRowSignature(),
+                    timestampUtc
+            );
+            String hmacSeal = SIGNATURE_ENGINE.calculateSignature(auditHmacSecret, payload);
+            String tsaTokenBase64 = resolveOptionalTsaToken(payload);
+            auditAnchorStoragePort.saveAnchor(new AuditTrustAnchor(
+                    saved.getLogId(),
+                    count,
+                    saved.getRowSignature(),
+                    timestampUtc,
+                    hmacSeal,
+                    tsaTokenBase64
+            ));
+        } catch (Exception ex) {
+            log.warn("[JvmAuditQueueWorker] Non-fatal failure publishing audit trust anchor for logId={}: {}",
+                    saved.getLogId(), ex.getMessage());
+        }
+    }
+
+    private String resolveOptionalTsaToken(String payload) {
+        if (auditAnchorTsaPort == null) {
+            return null;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8));
+            String sha256Hex = HexFormat.of().formatHex(digest);
+            return auditAnchorTsaPort.requestTimestampTokenBase64(sha256Hex).orElse(null);
+        } catch (Exception ex) {
+            return null;
         }
     }
 }

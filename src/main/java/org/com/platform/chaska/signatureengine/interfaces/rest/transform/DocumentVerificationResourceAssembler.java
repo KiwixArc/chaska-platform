@@ -6,18 +6,24 @@ import org.com.platform.chaska.signatureengine.domain.model.valueobjects.Documen
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.DocumentValidityReport;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.DocumentViewerSummaryReport;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.EligibleSignerSummary;
+import org.com.platform.chaska.signatureengine.domain.model.valueobjects.EmbeddedPdfSignatureInfo;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.IntegrityLayerReport;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.SignatureSlotEvaluation;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.TsaTimestampResult;
+import org.com.platform.chaska.signatureengine.domain.model.valueobjects.VisualForgeryWarningInfo;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.CertificateValidityResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.DocumentIntegrityComparisonResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.DocumentSignatureStatusResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.DocumentValidityResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.DocumentViewerSummaryResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.EligibleSignerResource;
+import org.com.platform.chaska.signatureengine.interfaces.rest.resources.EmbeddedPdfSignatureResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.IntegrityLayerResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.SignatureSlotEvaluationResource;
 import org.com.platform.chaska.signatureengine.interfaces.rest.resources.TsaTimestampResource;
+import org.com.platform.chaska.signatureengine.interfaces.rest.resources.VisualForgeryWarningResource;
+
+import java.util.List;
 
 public final class DocumentVerificationResourceAssembler {
 
@@ -25,6 +31,16 @@ public final class DocumentVerificationResourceAssembler {
     }
 
     public static DocumentViewerSummaryResource toViewerSummaryResource(DocumentViewerSummaryReport report) {
+        List<EmbeddedPdfSignatureResource> embeddedSignatures = report.embeddedSignatures() != null
+                ? report.embeddedSignatures().stream()
+                .map(DocumentVerificationResourceAssembler::toEmbeddedPdfSignatureResource)
+                .toList()
+                : List.of();
+        List<VisualForgeryWarningResource> visualForgeryWarnings = report.visualForgeryWarnings() != null
+                ? report.visualForgeryWarnings().stream()
+                .map(DocumentVerificationResourceAssembler::toVisualForgeryWarningResource)
+                .toList()
+                : List.of();
         return new DocumentViewerSummaryResource(
                 toSignatureStatusResource(report.signatureStatus()),
                 toDocumentValidityResource(report.documentValidity()),
@@ -32,7 +48,35 @@ public final class DocumentVerificationResourceAssembler {
                         .map(DocumentVerificationResourceAssembler::toCertificateValidityResource)
                         .toList(),
                 toTsaTimestampResource(report.tsaStatus()),
-                toIntegrityComparisonResource(report.integrityComparison())
+                toIntegrityComparisonResource(report.integrityComparison()),
+                embeddedSignatures,
+                visualForgeryWarnings
+        );
+    }
+
+    public static EmbeddedPdfSignatureResource toEmbeddedPdfSignatureResource(EmbeddedPdfSignatureInfo info) {
+        return new EmbeddedPdfSignatureResource(
+                info.fieldName(),
+                info.subFilter(),
+                info.padesProfile(),
+                info.signerCommonName(),
+                info.signerDni(),
+                info.signerSerialNumber(),
+                info.signingTime(),
+                info.signatureCryptographicallyValid(),
+                info.byteRangeCoversWholeDocument(),
+                info.hasRfc3161Timestamp(),
+                info.hasDssValidationData()
+        );
+    }
+
+    public static VisualForgeryWarningResource toVisualForgeryWarningResource(VisualForgeryWarningInfo warning) {
+        return new VisualForgeryWarningResource(
+                warning.vectorCode(),
+                warning.severity(),
+                warning.pageNumber(),
+                warning.fieldName(),
+                warning.message()
         );
     }
 

@@ -1,13 +1,17 @@
 package org.com.platform.chaska.audittrail;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
 import org.com.platform.chaska.audittrail.domain.model.services.IntegrityVerificationService;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditIntegrityReport;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTamperAlert;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.EventType;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
 import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
+import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
+import org.com.platform.chaska.audittrail.infrastructure.storage.inmemory.InMemoryAuditAnchorStorageAdapter;
+import org.com.platform.chaska.audittrail.infrastructure.storage.inmemory.InMemoryAuditTamperAlertAdapter;
 import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
 import org.com.platform.chaska.iam.domain.model.valueobjects.RoleType;
 import org.com.platform.chaska.iam.infrastructure.authorization.jwt.JwtTokenProvider;
@@ -18,13 +22,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -58,6 +63,15 @@ class AuditTrailChainIntegrityIntegrationTest {
 
     @Autowired
     private JwtTokenProvider jwtTokenProvider;
+
+    @Autowired
+    private InMemoryAuditAnchorStorageAdapter inMemoryAuditAnchorStorageAdapter;
+
+    @Autowired
+    private InMemoryAuditTamperAlertAdapter inMemoryAuditTamperAlertAdapter;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
 
     @Value("${security.audit.hmac-secret}")
     private String auditHmacSecret;
@@ -197,5 +211,128 @@ class AuditTrailChainIntegrityIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.isTampered").value(false))
                 .andExpect(jsonPath("$.totalRecordsChecked").isNumber());
+    }
+
+    @Test
+    @DisplayName("Should publish external WORM/InMemory trust anchor and detect TAIL_TRUNCATION_OR_REPLACEMENT without mutating audit table")
+    void shouldPublishAnchorAndDetectTailTruncationOrReplacement() {
+        inMemoryAuditAnchorStorageAdapter.clear();
+        inMemoryAuditTamperAlertAdapter.clear();
+        UUID actorId = UUID.randomUUID();
+        auditTrailContextFacade.recordSecurityEvent(
+                actorId,
+                "192.168.10.20",
+                EventType.DOCUMENT_VIEWED,
+                "Created document for anchor verification",
+                ResourceType.DOCUMENT,
+                "doc-anchor-1"
+        );
+
+        AuditIntegrityReport cleanReport = integrityVerificationService.verifyCompleteAuditTrail();
+        assertThat(cleanReport.isTampered()).isFalse();
+        assertThat(inMemoryAuditAnchorStorageAdapter.loadLatestAnchor()).isPresent();
+        assertThat(inMemoryAuditTamperAlertAdapter.getAlerts()).isEmpty();
+
+        // Simulate tail truncation / chain replacement: external anchor expects more rows than DB holds
+        AuditTrustAnchor existingAnchor = inMemoryAuditAnchorStorageAdapter.loadLatestAnchor().orElseThrow();
+        long inflatedCount = existingAnchor.count() + 10L;
+        String ts = existingAnchor.timestampUtc();
+        String payload = RowSignatureEngine.buildAnchorCanonicalPayload(
+                existingAnchor.logId(),
+                inflatedCount,
+                existingAnchor.latestRowSignature(),
+                ts
+        );
+        RowSignatureEngine engine = new RowSignatureEngine();
+        String validSeal = engine.calculateSignature(auditHmacSecret, payload);
+        inMemoryAuditAnchorStorageAdapter.saveAnchor(new AuditTrustAnchor(
+                existingAnchor.logId(),
+                inflatedCount,
+                existingAnchor.latestRowSignature(),
+                ts,
+                validSeal,
+                null
+        ));
+
+        long countBeforeVerification = immutableAuditLogRepository.count();
+
+        AuditIntegrityReport truncatedReport = integrityVerificationService.verifyCompleteAuditTrail();
+        AuditIntegrityReport secondReport = integrityVerificationService.verifyCompleteAuditTrail();
+
+        assertThat(truncatedReport.isTampered()).isTrue();
+        assertThat(truncatedReport.diagnosticDetails())
+                .anyMatch(detail -> detail.contains("TAIL_TRUNCATION_OR_REPLACEMENT"));
+        assertThat(secondReport.totalRecordsChecked()).isEqualTo(truncatedReport.totalRecordsChecked());
+        assertThat(immutableAuditLogRepository.count()).isEqualTo(countBeforeVerification);
+        assertThat(immutableAuditLogRepository.findAll())
+                .noneMatch(entry -> "INTEGRITY_TAMPERING_DETECTED".equals(entry.getEventTypeCode()));
+
+        assertThat(inMemoryAuditTamperAlertAdapter.getAlerts()).hasSize(2);
+        AuditTamperAlert alert = inMemoryAuditTamperAlertAdapter.getAlerts().get(0);
+        assertThat(alert.failureClassification()).isEqualTo("TAIL_TRUNCATION_OR_REPLACEMENT");
+        assertThat(alert.observedRowCount()).isEqualTo(truncatedReport.totalRecordsChecked());
+        assertThat(alert.anchoredCount()).isEqualTo(inflatedCount);
+        assertThat(alert.anchorLogId()).isEqualTo(existingAnchor.logId());
+        String expectedAlertPayload = RowSignatureEngine.buildAlertCanonicalPayload(
+                alert.alertId(),
+                alert.detectedAtUtc(),
+                alert.failureClassification(),
+                alert.observedRowCount(),
+                alert.compromisedLogIds().stream().map(String::valueOf).collect(Collectors.joining(","))
+        );
+        assertThat(engine.verifySignature(auditHmacSecret, expectedAlertPayload, alert.alertHmacSeal())).isTrue();
+    }
+
+    @Test
+    @DisplayName("Should emit HMAC-sealed out-of-band tamper alert on CORRUPTED_ROW without inserting into immutable_audit_logs")
+    void shouldEmitOutOfBandTamperAlertWithoutMutatingAuditTable() {
+        inMemoryAuditAnchorStorageAdapter.clear();
+        inMemoryAuditTamperAlertAdapter.clear();
+        auditQueueProducer.flush();
+
+        UUID actorId = UUID.randomUUID();
+        Long compromisedLogId = auditTrailContextFacade.recordSecurityEvent(
+                actorId,
+                "192.168.10.30",
+                EventType.DOCUMENT_DOWNLOADED,
+                "Legitimate download payload before SQL tampering",
+                ResourceType.DOCUMENT,
+                "doc-tamper-1"
+        );
+        long countBeforeVerification = immutableAuditLogRepository.count();
+
+        // Simulate direct out-of-band SQL row alteration in the database
+        int updatedRows = jdbcTemplate.update(
+                "UPDATE immutable_audit_logs SET action_payload = ? WHERE log_id = ?",
+                "DBA_TAMPERED_ACTION_PAYLOAD",
+                compromisedLogId
+        );
+        assertThat(updatedRows).isEqualTo(1);
+
+        AuditIntegrityReport firstReport = integrityVerificationService.verifyCompleteAuditTrail();
+        AuditIntegrityReport secondReport = integrityVerificationService.verifyCompleteAuditTrail();
+
+        assertThat(firstReport.isTampered()).isTrue();
+        assertThat(firstReport.compromisedLogIds()).contains(compromisedLogId);
+        assertThat(secondReport.totalRecordsChecked()).isEqualTo(firstReport.totalRecordsChecked());
+        assertThat(immutableAuditLogRepository.count()).isEqualTo(countBeforeVerification);
+        assertThat(immutableAuditLogRepository.findAll())
+                .noneMatch(entry -> "INTEGRITY_TAMPERING_DETECTED".equals(entry.getEventTypeCode()));
+
+        assertThat(inMemoryAuditTamperAlertAdapter.getAlerts()).hasSize(2);
+        AuditTamperAlert alert = inMemoryAuditTamperAlertAdapter.getAlerts().get(0);
+        assertThat(alert.failureClassification()).isEqualTo("CORRUPTED_ROW");
+        assertThat(alert.observedRowCount()).isEqualTo(firstReport.totalRecordsChecked());
+        assertThat(alert.compromisedLogIds()).contains(compromisedLogId);
+
+        RowSignatureEngine engine = new RowSignatureEngine();
+        String expectedAlertPayload = RowSignatureEngine.buildAlertCanonicalPayload(
+                alert.alertId(),
+                alert.detectedAtUtc(),
+                alert.failureClassification(),
+                alert.observedRowCount(),
+                alert.compromisedLogIds().stream().map(String::valueOf).collect(Collectors.joining(","))
+        );
+        assertThat(engine.verifySignature(auditHmacSecret, expectedAlertPayload, alert.alertHmacSeal())).isTrue();
     }
 }
