@@ -1,14 +1,17 @@
 package org.com.platform.chaska.audittrail.domain.services;
 
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -126,6 +129,58 @@ public class RowSignatureEngine {
         }
         String calculated = calculateSignature(secretKey, canonicalRecord);
         return existingSignature.equalsIgnoreCase(calculated);
+    }
+
+    /**
+     * Builds the canonical string sealed by HMAC-SHA256 for external WORM audit trust anchors.
+     */
+    public static String buildAnchorCanonicalPayload(
+            long logId,
+            long count,
+            String latestRowSignature,
+            String timestampUtc
+    ) {
+        return logId + "|" + count + "|" + (latestRowSignature != null ? latestRowSignature : "") + "|" + timestampUtc;
+    }
+
+    /**
+     * Enforces non-default, >= 32-byte HMAC secrets when running under {@code prod} or any profile
+     * outside {@code dev}/{@code test}/default-no-profile.
+     */
+    public static void validateHmacSecretForEnvironment(
+            Environment environment,
+            String secret,
+            String componentName
+    ) {
+        if (environment == null) {
+            return;
+        }
+        String[] activeProfiles = environment.getActiveProfiles();
+        if (activeProfiles.length == 0) {
+            return;
+        }
+        boolean hasProdProfile = Arrays.stream(activeProfiles).anyMatch("prod"::equalsIgnoreCase);
+        boolean allDevOrTest = Arrays.stream(activeProfiles)
+                .allMatch(p -> "dev".equalsIgnoreCase(p) || "test".equalsIgnoreCase(p));
+        if (!hasProdProfile && allDevOrTest) {
+            return;
+        }
+
+        Set<String> knownDefaults = Set.of(
+                "ChaskaZeroTrustHmacSecretKey2026!",
+                "change-me-dev-only-audit-hmac-secret-2026"
+        );
+        if (secret == null
+                || secret.isBlank()
+                || knownDefaults.contains(secret.trim())
+                || secret.trim().toLowerCase().startsWith("change-me")
+                || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalStateException(
+                    "SECURITY_MISCONFIGURATION: " + componentName
+                            + " requires a non-default security.audit.hmac-secret of at least 32 bytes when running under profile(s) "
+                            + Arrays.toString(activeProfiles)
+            );
+        }
     }
 }
 

@@ -1,14 +1,22 @@
 package org.com.platform.chaska.audittrail.application.internal.queryservices.integrity;
 
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.com.platform.chaska.audittrail.application.internal.outboundservices.storage.AuditAnchorStoragePort;
+import org.com.platform.chaska.audittrail.application.internal.outboundservices.tsa.AuditAnchorTsaPort;
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
 import org.com.platform.chaska.audittrail.domain.model.services.IntegrityVerificationService;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditEventMessage;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditIntegrityReport;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
+import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
 import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,10 +24,16 @@ import org.springframework.transaction.annotation.Transactional;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -42,6 +56,18 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
     @Value("${security.audit.anchor-path:.context/audit-anchors/latest-audit-anchor.json}")
     private String anchorFilePath;
 
+    @Autowired(required = false)
+    private Environment environment;
+
+    @Autowired(required = false)
+    private AuditAnchorStoragePort auditAnchorStoragePort;
+
+    @Autowired(required = false)
+    private AuditQueueProducer auditQueueProducer;
+
+    @Autowired(required = false)
+    private AuditAnchorTsaPort auditAnchorTsaPort;
+
     /**
      * Constructs the integrity verification service with audit repository and ACL facade.
      *
@@ -54,6 +80,11 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
     ) {
         this.immutableAuditLogRepository = immutableAuditLogRepository;
         this.auditTrailContextFacade = auditTrailContextFacade;
+    }
+
+    @PostConstruct
+    public void validateConfiguration() {
+        RowSignatureEngine.validateHmacSecretForEnvironment(environment, auditHmacSecret, "IntegrityVerificationServiceImpl");
     }
 
     /**
@@ -110,27 +141,64 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
 
         boolean isTampered = !compromisedLogIds.isEmpty();
 
+        // 3. Anti-truncation & chain-replacement verification against external WORM trust anchor
+        if (auditAnchorStoragePort != null) {
+            Optional<AuditTrustAnchor> latestAnchorOpt = auditAnchorStoragePort.loadLatestAnchor();
+            if (latestAnchorOpt.isPresent()) {
+                AuditTrustAnchor anchor = latestAnchorOpt.get();
+                boolean anchorTampered = verifyAgainstExternalAnchor(anchor, allLogs, diagnosticDetails);
+                if (anchorTampered) {
+                    isTampered = true;
+                    if (!compromisedLogIds.contains(anchor.logId())) {
+                        compromisedLogIds.add(anchor.logId());
+                    }
+                }
+            }
+        }
+
         LocalDateTime verifiedAtUtc = LocalDateTime.now(ZoneOffset.UTC);
 
         if (isTampered) {
             log.error("[SECURITY_CRITICAL] Audit trail integrity COMPROMISED! Tampered log IDs: {}. Diagnostics: {}",
                     compromisedLogIds, diagnosticDetails);
 
-            // Emit immediate security incident event
-            auditTrailContextFacade.enqueueSecurityEvent(
-                    new UUID(0L, 0L),
-                    "127.0.0.1",
-                    "INTEGRITY_TAMPERING_DETECTED",
-                    String.format("Tampered logs detected: %s", compromisedLogIds),
-                    ResourceType.AUDIT_TRAIL,
-                    "SECURITY_SYSTEM",
-                    null
-            );
+            String tamperingPayload = String.format("Tampered logs detected: %s | %s",
+                    compromisedLogIds, String.join("; ", diagnosticDetails));
+            if (auditQueueProducer != null) {
+                auditQueueProducer.recordSynchronous(new AuditEventMessage(
+                        new UUID(0L, 0L),
+                        "127.0.0.1",
+                        "INTEGRITY_TAMPERING_DETECTED",
+                        tamperingPayload,
+                        ResourceType.AUDIT_TRAIL,
+                        "SECURITY_SYSTEM",
+                        null,
+                        verifiedAtUtc,
+                        "SYSTEM",
+                        "FAILURE",
+                        null,
+                        null,
+                        null,
+                        null
+                ));
+            } else if (auditTrailContextFacade != null) {
+                auditTrailContextFacade.recordSecurityEvent(
+                        new UUID(0L, 0L),
+                        "127.0.0.1",
+                        "INTEGRITY_TAMPERING_DETECTED",
+                        tamperingPayload,
+                        ResourceType.AUDIT_TRAIL,
+                        "SECURITY_SYSTEM",
+                        null
+                );
+            }
         } else {
             log.info("[IntegrityVerificationService] Audit trail verified cleanly. {} records validated with 0 discrepancies.",
                     allLogs.size());
             if (!allLogs.isEmpty()) {
-                writeExternalTrustAnchor(verifiedAtUtc, allLogs.size(), allLogs.get(allLogs.size() - 1));
+                ImmutableAuditLog latestLog = allLogs.get(allLogs.size() - 1);
+                writeExternalTrustAnchor(verifiedAtUtc, allLogs.size(), latestLog);
+                publishExternalAnchor(allLogs.size(), latestLog);
             }
         }
 
@@ -141,6 +209,94 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
                 diagnosticDetails,
                 verifiedAtUtc
         );
+    }
+
+    private boolean verifyAgainstExternalAnchor(
+            AuditTrustAnchor anchor,
+            List<ImmutableAuditLog> allLogs,
+            List<String> diagnosticDetails
+    ) {
+        String expectedPayload = RowSignatureEngine.buildAnchorCanonicalPayload(
+                anchor.logId(),
+                anchor.count(),
+                anchor.latestRowSignature(),
+                anchor.timestampUtc()
+        );
+        String expectedSeal = SIGNATURE_ENGINE.calculateSignature(auditHmacSecret, expectedPayload);
+        byte[] expectedBytes = expectedSeal.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+        byte[] actualBytes = anchor.anchorHmacSeal() != null
+                ? anchor.anchorHmacSeal().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8)
+                : new byte[0];
+        if (!MessageDigest.isEqual(expectedBytes, actualBytes)) {
+            diagnosticDetails.add(String.format(
+                    "TAIL_TRUNCATION_OR_REPLACEMENT: External trust anchor HMAC seal mismatch for logId=%d",
+                    anchor.logId()
+            ));
+            return true;
+        }
+        if ((long) allLogs.size() < anchor.count()) {
+            diagnosticDetails.add(String.format(
+                    "TAIL_TRUNCATION_OR_REPLACEMENT: Database contains %d audit logs, fewer than anchored count %d (anchor logId=%d)",
+                    allLogs.size(), anchor.count(), anchor.logId()
+            ));
+            return true;
+        }
+        ImmutableAuditLog anchoredEntry = allLogs.stream()
+                .filter(entry -> Objects.equals(entry.getLogId(), anchor.logId()))
+                .findFirst()
+                .orElse(null);
+        if (anchoredEntry == null
+                || anchor.latestRowSignature() == null
+                || !MessageDigest.isEqual(
+                        anchor.latestRowSignature().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8),
+                        (anchoredEntry.getRowSignature() != null ? anchoredEntry.getRowSignature().toLowerCase(Locale.ROOT) : "")
+                                .getBytes(StandardCharsets.UTF_8))) {
+            diagnosticDetails.add(String.format(
+                    "TAIL_TRUNCATION_OR_REPLACEMENT: Anchored logId=%d missing or rowSignature mismatch against WORM anchor",
+                    anchor.logId()
+            ));
+            return true;
+        }
+        return false;
+    }
+
+    private void publishExternalAnchor(int totalRecordsChecked, ImmutableAuditLog latestLog) {
+        if (auditAnchorStoragePort == null || latestLog == null || latestLog.getLogId() == null) {
+            return;
+        }
+        try {
+            String timestampUtc = Instant.now().toString();
+            String payload = RowSignatureEngine.buildAnchorCanonicalPayload(
+                    latestLog.getLogId(),
+                    totalRecordsChecked,
+                    latestLog.getRowSignature(),
+                    timestampUtc
+            );
+            String seal = SIGNATURE_ENGINE.calculateSignature(auditHmacSecret, payload);
+            String tsaTokenBase64 = resolveOptionalTsaToken(payload);
+            auditAnchorStoragePort.saveAnchor(new AuditTrustAnchor(
+                    latestLog.getLogId(),
+                    totalRecordsChecked,
+                    latestLog.getRowSignature(),
+                    timestampUtc,
+                    seal,
+                    tsaTokenBase64
+            ));
+        } catch (Exception ex) {
+            log.warn("[IntegrityVerificationService] Could not publish external audit trust anchor: {}", ex.getMessage());
+        }
+    }
+
+    private String resolveOptionalTsaToken(String payload) {
+        if (auditAnchorTsaPort == null) {
+            return null;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8));
+            return auditAnchorTsaPort.requestTimestampTokenBase64(HexFormat.of().formatHex(digest)).orElse(null);
+        } catch (Exception ex) {
+            return null;
+        }
     }
 
     private void writeExternalTrustAnchor(

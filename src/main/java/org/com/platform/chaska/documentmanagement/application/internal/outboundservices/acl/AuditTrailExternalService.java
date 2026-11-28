@@ -2,8 +2,10 @@ package org.com.platform.chaska.documentmanagement.application.internal.outbound
 
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
 import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
+import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade.DocumentTraceabilityLogEntry;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -72,6 +74,10 @@ public class AuditTrailExternalService {
                 resourceId,
                 fileHashSha256
         );
+    }
+
+    public List<DocumentTraceabilityLogEntry> findTraceabilityLogsByResourceIds(List<String> resourceIds, int limit) {
+        return auditTrailContextFacade.findLogsByResourceIds(resourceIds, limit);
     }
 }
 

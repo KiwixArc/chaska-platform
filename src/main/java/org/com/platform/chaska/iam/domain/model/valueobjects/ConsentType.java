@@ -6,6 +6,7 @@ package org.com.platform.chaska.iam.domain.model.valueobjects;
 public enum ConsentType {
     TERMS_AND_CONDITIONS,
     DATA_PROCESSING_NGO,
+    ARCO_RIGHTS_ACKNOWLEDGMENT,
     COMMERCIAL_NOTIFICATIONS
 }
 

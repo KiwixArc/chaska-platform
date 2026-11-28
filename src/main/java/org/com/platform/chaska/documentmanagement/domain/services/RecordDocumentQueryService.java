@@ -11,6 +11,7 @@ import org.com.platform.chaska.documentmanagement.domain.model.queries.GetRecord
 import org.com.platform.chaska.documentmanagement.domain.model.queries.GetRecordRelationshipsByDocumentIdQuery;
 import org.com.platform.chaska.documentmanagement.domain.model.queries.VerifyDocumentVersionIntegrityQuery;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentBinaryPayload;
+import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.DocumentTraceabilityEvent;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.StorageHealthStatus;
 import org.com.platform.chaska.documentmanagement.domain.model.valueobjects.StorageIntegrityReport;
 
@@ -105,5 +106,16 @@ public interface RecordDocumentQueryService {
      * @return document count
      */
     long countDocumentsByExpedientId(UUID expedientId);
+
+    /**
+     * Retrieves cryptographically verified forensic audit trail events for a {@link RecordDocument},
+     * all of its {@link DocumentVersion} instances, and associated {@code SignatureSlot} records,
+     * ordered newest-first up to {@code limit} entries.
+     *
+     * @param documentId target {@link RecordDocument} UUID
+     * @param limit      maximum entries requested (clamped to {@code [1, 1000]})
+     * @return ordered list of {@link DocumentTraceabilityEvent} items
+     */
+    List<DocumentTraceabilityEvent> getDocumentAuditTrail(UUID documentId, int limit);
 }
 

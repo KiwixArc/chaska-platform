@@ -9,6 +9,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.com.platform.chaska.audittrail.infrastructure.context.ForensicRequestContextResolver;
+import org.com.platform.chaska.iam.domain.model.entities.AuthenticationChallenge;
 import org.com.platform.chaska.iam.domain.model.commands.IssueHardwareReauthChallengeCommand;
 import org.com.platform.chaska.iam.domain.services.AuthenticationCommandService;
 import org.com.platform.chaska.iam.interfaces.rest.resources.AuthenticatedSessionResource;
@@ -18,7 +19,11 @@ import org.com.platform.chaska.iam.interfaces.rest.resources.IssueChallengeResou
 import org.com.platform.chaska.iam.interfaces.rest.resources.SignInResource;
 import org.com.platform.chaska.iam.interfaces.rest.resources.VerifyHardwareReauthResource;
 import org.com.platform.chaska.iam.interfaces.rest.transform.AuthenticationResourceAssembler;
+import org.com.platform.chaska.shared.domain.model.valueobjects.SignedIntentEnvelope;
+import org.com.platform.chaska.shared.domain.model.valueobjects.SigningIntentPayload;
+import org.com.platform.chaska.shared.infrastructure.security.SigningIntentService;
 import org.com.platform.chaska.shared.interfaces.rest.resources.ErrorResponseResource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -27,6 +32,10 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.UUID;
 
 /**
  * REST controller implementing the Zero Trust two-phase authentication protocol and continuous
@@ -41,6 +50,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class AuthenticationController {
 
     private final AuthenticationCommandService authenticationCommandService;
+    private final SigningIntentService signingIntentService;
 
     /**
      * Constructs the authentication controller with its IAM command service.
@@ -48,7 +58,16 @@ public class AuthenticationController {
      * @param authenticationCommandService service orchestrating challenge issuance, sign-in, and hardware re-authentication
      */
     public AuthenticationController(AuthenticationCommandService authenticationCommandService) {
+        this(authenticationCommandService, null);
+    }
+
+    @Autowired
+    public AuthenticationController(
+            AuthenticationCommandService authenticationCommandService,
+            @Autowired(required = false) SigningIntentService signingIntentService
+    ) {
         this.authenticationCommandService = authenticationCommandService;
+        this.signingIntentService = signingIntentService;
     }
 
     /**
@@ -79,8 +98,9 @@ public class AuthenticationController {
         String clientIp = resolveClientIp(httpRequest);
         var command = AuthenticationResourceAssembler.toCommandFromResource(resource, clientIp);
         var challenge = authenticationCommandService.handle(command);
+        SignedIntentEnvelope signingIntent = buildAuthSigningIntent(challenge, "Autenticación Zero Trust Ch'asca");
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(AuthenticationResourceAssembler.toResourceFromEntity(challenge));
+                .body(AuthenticationResourceAssembler.toResourceFromEntity(challenge, signingIntent));
     }
 
     /**
@@ -147,8 +167,9 @@ public class AuthenticationController {
     ) {
         String clientIp = resolveClientIp(httpRequest);
         var challenge = authenticationCommandService.handle(new IssueHardwareReauthChallengeCommand(clientIp));
+        SignedIntentEnvelope signingIntent = buildAuthSigningIntent(challenge, "Reautenticación Hardware DNIe 3.0");
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(AuthenticationResourceAssembler.toResourceFromEntity(challenge));
+                .body(AuthenticationResourceAssembler.toResourceFromEntity(challenge, signingIntent));
     }
 
     /**
@@ -191,6 +212,25 @@ public class AuthenticationController {
         var command = AuthenticationResourceAssembler.toCommandFromResource(resource, clientIp);
         var verification = authenticationCommandService.handle(command);
         return ResponseEntity.ok(AuthenticationResourceAssembler.toResourceFromValueObject(verification));
+    }
+
+    private SignedIntentEnvelope buildAuthSigningIntent(AuthenticationChallenge challenge, String title) {
+        if (signingIntentService == null || challenge == null) {
+            return null;
+        }
+        Instant expiresUtc = challenge.getExpiresAt() != null
+                ? challenge.getExpiresAt().atZone(ZoneId.systemDefault()).toInstant()
+                : Instant.now().plusSeconds(180);
+        return signingIntentService.signIntent(new SigningIntentPayload(
+                UUID.randomUUID(),
+                "SIGN_AUTH_CHALLENGE",
+                null,
+                challenge.getNonce(),
+                title,
+                "AUTHENTICATION",
+                challenge.getExpectedDni(),
+                expiresUtc.toString()
+        ));
     }
 
     private String resolveClientIp(HttpServletRequest httpRequest) {

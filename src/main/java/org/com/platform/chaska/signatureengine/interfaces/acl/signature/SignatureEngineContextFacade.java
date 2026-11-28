@@ -5,13 +5,17 @@ import org.com.platform.chaska.iam.domain.model.aggregates.Account;
 import org.com.platform.chaska.iam.domain.model.valueobjects.SystemPermission;
 import org.com.platform.chaska.iam.interfaces.rest.resources.UserAuthorizationProfileResource;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.acl.IamExternalService;
+import org.com.platform.chaska.signatureengine.application.internal.outboundservices.pdf.PdfForensicAnalyzerPort;
 import org.com.platform.chaska.signatureengine.domain.model.entities.SignatureSlot;
+import org.com.platform.chaska.signatureengine.domain.model.valueobjects.PdfForensicAnalysisReport;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.SignatureRole;
 import org.com.platform.chaska.signatureengine.domain.model.valueobjects.SlotStatus;
 import org.com.platform.chaska.signatureengine.domain.repositories.SignatureSlotRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -39,15 +43,67 @@ public class SignatureEngineContextFacade {
         }
     }
 
+    public record PdfForgeryWarningSnapshot(
+            String vectorCode,
+            String severity,
+            Integer pageNumber,
+            String fieldName,
+            String message
+    ) {
+    }
+
     private final SignatureSlotRepository signatureSlotRepository;
     private final IamExternalService iamExternalService;
+    private final PdfForensicAnalyzerPort pdfForensicAnalyzerPort;
 
     public SignatureEngineContextFacade(
             SignatureSlotRepository signatureSlotRepository,
             IamExternalService iamExternalService
     ) {
+        this(signatureSlotRepository, iamExternalService, null);
+    }
+
+    @Autowired
+    public SignatureEngineContextFacade(
+            SignatureSlotRepository signatureSlotRepository,
+            IamExternalService iamExternalService,
+            @Autowired(required = false) PdfForensicAnalyzerPort pdfForensicAnalyzerPort
+    ) {
         this.signatureSlotRepository = signatureSlotRepository;
         this.iamExternalService = iamExternalService;
+        this.pdfForensicAnalyzerPort = pdfForensicAnalyzerPort;
+    }
+
+    public List<PdfForgeryWarningSnapshot> inspectPdfForgeryWarnings(byte[] pdfBytes) {
+        if (pdfForensicAnalyzerPort == null || pdfBytes == null || pdfBytes.length == 0) {
+            return List.of();
+        }
+        PdfForensicAnalysisReport report = pdfForensicAnalyzerPort.analyze(pdfBytes);
+        return report.visualForgeryWarnings().stream()
+                .map(w -> new PdfForgeryWarningSnapshot(
+                        w.vectorCode(),
+                        w.severity(),
+                        w.pageNumber(),
+                        w.fieldName(),
+                        w.message()
+                ))
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public List<UUID> findSlotIdsByVersionIds(Collection<UUID> versionIds) {
+        if (versionIds == null || versionIds.isEmpty()) {
+            return List.of();
+        }
+        return versionIds.stream()
+                .filter(java.util.Objects::nonNull)
+                .flatMap(versionId -> signatureSlotRepository
+                        .findAllByDocumentVersion_VersionIdOrderByPageNumberAscCoordinateYAsc(versionId)
+                        .stream())
+                .map(SignatureSlot::getSlotId)
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .toList();
     }
 
     @Transactional(readOnly = true)

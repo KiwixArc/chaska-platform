@@ -3,6 +3,7 @@ package org.com.platform.chaska.documentmanagement.application.internal.commands
 import lombok.extern.slf4j.Slf4j;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.AuditTrailExternalService;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.IamExternalService;
+import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.SignatureEngineExternalService;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.acl.UsersExternalService;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.pdf.DocumentPdfInspectorPort;
 import org.com.platform.chaska.documentmanagement.application.internal.outboundservices.storage.DocumentStoragePort;
@@ -74,6 +75,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
     private final AuditTrailExternalService auditTrailExternalService;
     private final MinioStorageProperties storageProperties;
     private final ApplicationEventPublisher applicationEventPublisher;
+    private final SignatureEngineExternalService signatureEngineExternalService;
 
     /**
      * Convenience constructor for unit testing without an {@link ApplicationEventPublisher}.
@@ -101,15 +103,14 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
                 iamExternalService,
                 auditTrailExternalService,
                 storageProperties,
+                null,
                 null
         );
     }
 
     /**
-     * Primary Spring-injected constructor wiring repositories, storage/PDF ports, ABAC guard,
-     * cross-context ACL services, storage configuration, and domain event publisher.
+     * Convenience constructor preserving 11-argument unit test compatibility.
      */
-    @Autowired
     public RecordDocumentCommandServiceImpl(
             RecordDocumentRepository recordDocumentRepository,
             ExpedientRepository expedientRepository,
@@ -123,6 +124,41 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
             MinioStorageProperties storageProperties,
             ApplicationEventPublisher applicationEventPublisher
     ) {
+        this(
+                recordDocumentRepository,
+                expedientRepository,
+                recordRelationshipRepository,
+                documentStoragePort,
+                documentPdfInspectorPort,
+                documentAccessGuard,
+                usersExternalService,
+                iamExternalService,
+                auditTrailExternalService,
+                storageProperties,
+                applicationEventPublisher,
+                null
+        );
+    }
+
+    /**
+     * Primary Spring-injected constructor wiring repositories, storage/PDF ports, ABAC guard,
+     * cross-context ACL services, storage configuration, domain event publisher, and signature forensics ACL.
+     */
+    @Autowired
+    public RecordDocumentCommandServiceImpl(
+            RecordDocumentRepository recordDocumentRepository,
+            ExpedientRepository expedientRepository,
+            RecordRelationshipRepository recordRelationshipRepository,
+            DocumentStoragePort documentStoragePort,
+            DocumentPdfInspectorPort documentPdfInspectorPort,
+            DocumentAccessGuard documentAccessGuard,
+            UsersExternalService usersExternalService,
+            IamExternalService iamExternalService,
+            AuditTrailExternalService auditTrailExternalService,
+            MinioStorageProperties storageProperties,
+            ApplicationEventPublisher applicationEventPublisher,
+            @Autowired(required = false) SignatureEngineExternalService signatureEngineExternalService
+    ) {
         this.recordDocumentRepository = recordDocumentRepository;
         this.expedientRepository = expedientRepository;
         this.recordRelationshipRepository = recordRelationshipRepository;
@@ -134,6 +170,7 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         this.auditTrailExternalService = auditTrailExternalService;
         this.storageProperties = storageProperties;
         this.applicationEventPublisher = applicationEventPublisher;
+        this.signatureEngineExternalService = signatureEngineExternalService;
     }
 
     /** {@inheritDoc} */
@@ -299,6 +336,16 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         log.info("[RecordDocumentCommandService] Registered RecordDocument {} (id={}, v1 SHA-256={}) in WORM storage",
                 saved.getDocumentCode(), saved.getDocumentId(), receipt.sha256Digest());
 
+        recordPdfForgeryWarningsIfDetected(
+                command.content(),
+                saved.getDocumentId(),
+                saved.getDocumentCode(),
+                1,
+                actorAccountId,
+                clientIp,
+                receipt.sha256Digest()
+        );
+
         if (applicationEventPublisher != null
                 && saved.getLatestVersion().isPresent()
                 && inspection.detectedSignatureTagsCount() > 0) {
@@ -404,13 +451,24 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
         UUID actorAccountId = command.actorAccountId() != null
                 ? command.actorAccountId()
                 : actorUser.getAccount().getAccountId();
+        String clientIp = resolveClientIp(command.clientIpAddress());
         auditTrailExternalService.enqueueDocumentEvent(
                 actorAccountId,
-                resolveClientIp(command.clientIpAddress()),
+                clientIp,
                 "DOC_EDITED",
                 String.format("Uploaded PDF version v%d for %s [key=%s, pages=%d]",
                         nextVersionNumber, document.getDocumentCode(), receipt.objectKey(), inspection.pageCount()),
                 document.getDocumentId().toString(),
+                receipt.sha256Digest()
+        );
+
+        recordPdfForgeryWarningsIfDetected(
+                command.content(),
+                document.getDocumentId(),
+                document.getDocumentCode(),
+                nextVersionNumber,
+                actorAccountId,
+                clientIp,
                 receipt.sha256Digest()
         );
 
@@ -884,6 +942,43 @@ public class RecordDocumentCommandServiceImpl implements RecordDocumentCommandSe
             return "application/pdf";
         }
         return mimeType.trim();
+    }
+
+    private void recordPdfForgeryWarningsIfDetected(
+            byte[] pdfBytes,
+            UUID documentId,
+            String documentCode,
+            int versionNumber,
+            UUID actorAccountId,
+            String clientIp,
+            String sha256Digest
+    ) {
+        if (signatureEngineExternalService == null || pdfBytes == null || pdfBytes.length == 0) {
+            return;
+        }
+        try {
+            var warnings = signatureEngineExternalService.inspectPdfForgeryWarnings(pdfBytes);
+            if (warnings == null || warnings.isEmpty()) {
+                return;
+            }
+            String summary = warnings.stream()
+                    .map(w -> w.vectorCode() + "(" + w.severity() + ", p" + (w.pageNumber() != null ? w.pageNumber() : "?") + "): " + w.message())
+                    .collect(java.util.stream.Collectors.joining(" | "));
+            auditTrailExternalService.recordCriticalDocumentIntegrityEvent(
+                    actorAccountId,
+                    clientIp,
+                    "PDF_FORGERY_WARNING_DETECTED",
+                    String.format("Ingested PDF v%d for %s triggered %d forensic warning(s): %s",
+                            versionNumber, documentCode, warnings.size(), summary),
+                    documentId.toString(),
+                    sha256Digest
+            );
+            log.warn("[RecordDocumentCommandService] Detected {} forensic PDF warning(s) on ingestion of {} v{}: {}",
+                    warnings.size(), documentCode, versionNumber, summary);
+        } catch (Exception ex) {
+            log.warn("[RecordDocumentCommandService] Non-fatal forensic PDF warning check error for {} v{}: {}",
+                    documentCode, versionNumber, ex.getMessage());
+        }
     }
 
     private String resolveClientIp(String suppliedIp) {

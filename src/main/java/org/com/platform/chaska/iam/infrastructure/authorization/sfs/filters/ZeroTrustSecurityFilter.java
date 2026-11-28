@@ -64,6 +64,9 @@ public class ZeroTrustSecurityFilter extends OncePerRequestFilter {
     public static final String HEADER_CF_CONNECTING_IP = "CF-Connecting-IP";
     private static final long HARDWARE_SESSION_TIMEOUT_SECONDS = 120L;
 
+    @org.springframework.beans.factory.annotation.Value("${security.auth.perimeter-mtls-header.enabled:false}")
+    private boolean perimeterMtlsHeaderEnabled;
+
     private final JwtTokenProvider jwtTokenProvider;
     private final AccountRepository accountRepository;
     private final HardwareTokenSessionRepository hardwareTokenSessionRepository;
@@ -200,9 +203,9 @@ public class ZeroTrustSecurityFilter extends OncePerRequestFilter {
         }
 
         // =========================================================================
-        // MODE 2: Cloudflare Access Perimeter mTLS Certificate Header (Direct Perimeter)
+        // MODE 2: Legacy Perimeter mTLS Header (disabled by default)
         // =========================================================================
-        if (clientDniHeader != null && !clientDniHeader.isBlank()) {
+        if (perimeterMtlsHeaderEnabled && clientDniHeader != null && !clientDniHeader.isBlank()) {
             Optional<Account> accountOpt = accountRepository.findByDocumentNumber(clientDniHeader.trim());
             if (accountOpt.isEmpty() || !Boolean.TRUE.equals(accountOpt.get().getIsActive())) {
                 writeErrorResponse(

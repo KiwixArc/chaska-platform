@@ -55,9 +55,11 @@ public class AuditEventTypeSeeder {
                 AuditEventType.constructEntity("AUDIT_EVENT_TYPE_REGISTERED", "Custom Audit Event Type Registered", "SECURITY_ADMINISTRATION", "INFO", "New dynamic audit event classification registered", false),
                 AuditEventType.constructEntity("PERMISSION_REVOKED", "System Permission Revoked", "SECURITY_ADMINISTRATION", "WARNING", "Privileges removed from role or business profile", false),
                 AuditEventType.constructEntity("DATA_CONSENT_GRANTED", "Data Privacy Consent Granted", "PRIVACY_COMPLIANCE", "INFO", "Personal data processing consent granted under Law 29733", false),
+                AuditEventType.constructEntity("DATA_PRIVACY_CONSENT_GRANTED", "Onboarding Data Privacy & ARCO Consent Granted", "PRIVACY_COMPLIANCE", "INFO", "Mandatory Law 29733 & ARCO rights consent granted during onboarding", false),
                 AuditEventType.constructEntity("DATA_CONSENT_REVOKED", "Data Privacy Consent Revoked", "PRIVACY_COMPLIANCE", "WARNING", "Personal data processing consent revoked by user", false),
                 AuditEventType.constructEntity("ARCO_REQUEST_FILED", "ARCO Privacy Request Filed", "PRIVACY_COMPLIANCE", "INFO", "User submitted formal ARCO access/rectification request", false),
                 AuditEventType.constructEntity("ARCO_REQUEST_APPROVED", "ARCO Privacy Request Approved", "PRIVACY_COMPLIANCE", "INFO", "Data protection officer approved and resolved ARCO request", false),
+                AuditEventType.constructEntity("PDF_FORGERY_WARNING_DETECTED", "PDF Visual/Structural Forgery Warning Detected", "SECURITY_INCIDENT", "WARNING", "Forensic PDF analyzer detected unlinked visual stamps, identity mismatch, or shadow updates", true),
                 AuditEventType.constructEntity("INTEGRITY_TAMPERING_DETECTED", "Database Tampering Incident Alert", "SECURITY_INCIDENT", "CRITICAL", "Periodic verification detected altered row_signature or broken chain", true)
         );
 
