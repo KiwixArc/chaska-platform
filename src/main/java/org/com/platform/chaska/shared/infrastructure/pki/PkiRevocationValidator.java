@@ -49,9 +49,12 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Shared PKI revocation validator supporting RFC 6960 OCSP queries with RFC 5280 CRL fallback,
- * {@code nextUpdate}-aware {@link ConcurrentHashMap} caching, raw DER evidence extraction for
- * PAdES-BASELINE-LT {@code /DSS}, and configurable {@code fail-closed} enforcement.
+ * Shared PKI revocation validator supporting RFC 6960 OCSP queries with RFC
+ * 5280 CRL fallback,
+ * {@code nextUpdate}-aware {@link ConcurrentHashMap} caching, raw DER evidence
+ * extraction for
+ * PAdES-BASELINE-LT {@code /DSS}, and configurable {@code fail-closed}
+ * enforcement.
  */
 @Slf4j
 @Service
@@ -73,8 +76,7 @@ public class PkiRevocationValidator {
     @Autowired
     public PkiRevocationValidator(
             @Value("${security.pki.revocation.fail-closed:false}") boolean failClosed,
-            @Value("${security.pki.revocation.timeout-ms:3000}") int timeoutMs
-    ) {
+            @Value("${security.pki.revocation.timeout-ms:3000}") int timeoutMs) {
         this.failClosed = failClosed;
         this.timeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
         this.httpClient = HttpClient.newBuilder()
@@ -106,8 +108,7 @@ public class PkiRevocationValidator {
                     ev.ocspResponseBytes(),
                     ev.crlBytes(),
                     ev.nextUpdate(),
-                    ev.detailMessage()
-            );
+                    ev.detailMessage());
         }
 
         RevocationEvidence ocspOutcome = queryOcspIfAvailable(certificate, issuerCandidates, now);
@@ -123,7 +124,8 @@ public class PkiRevocationValidator {
         }
 
         return RevocationEvidence.unreachable("Neither OCSP nor CRL endpoints were reachable for certificate serial "
-                + (certificate.getSerialNumber() != null ? certificate.getSerialNumber().toString(16).toUpperCase() : "UNKNOWN"));
+                + (certificate.getSerialNumber() != null ? certificate.getSerialNumber().toString(16).toUpperCase()
+                        : "UNKNOWN"));
     }
 
     public void clearCache() {
@@ -134,8 +136,7 @@ public class PkiRevocationValidator {
     private RevocationEvidence queryOcspIfAvailable(
             X509Certificate certificate,
             List<X509Certificate> issuerCandidates,
-            Instant now
-    ) {
+            Instant now) {
         List<String> ocspUrls = extractAiaUrls(certificate, AccessDescription.id_ad_ocsp);
         if (ocspUrls.isEmpty()) {
             return null;
@@ -143,7 +144,8 @@ public class PkiRevocationValidator {
 
         X509Certificate issuerCert = resolveIssuerCertificate(certificate, issuerCandidates);
         if (issuerCert == null) {
-            log.debug("[PkiRevocationValidator] Skipping OCSP because issuer X.509 certificate could not be resolved for {}",
+            log.debug(
+                    "[PkiRevocationValidator] Skipping OCSP because issuer X.509 certificate could not be resolved for {}",
                     certificate.getSubjectX500Principal());
             return null;
         }
@@ -155,8 +157,7 @@ public class PkiRevocationValidator {
             CertificateID certId = new CertificateID(
                     digCalcProv.get(CertificateID.HASH_SHA1),
                     new JcaX509CertificateHolder(issuerCert),
-                    certificate.getSerialNumber()
-            );
+                    certificate.getSerialNumber());
             OCSPReq ocspReq = new OCSPReqBuilder().addRequest(certId).build();
             byte[] reqBytes = ocspReq.getEncoded();
 
@@ -189,7 +190,8 @@ public class PkiRevocationValidator {
                             ? matched.getNextUpdate().toInstant()
                             : now.plusSeconds(DEFAULT_CACHE_FALLBACK_SECONDS);
                     if (matched.getNextUpdate() != null && nextUpdate.isBefore(now)) {
-                        log.debug("[PkiRevocationValidator] Ignoring stale OCSP response from {} (nextUpdate={})", url, nextUpdate);
+                        log.debug("[PkiRevocationValidator] Ignoring stale OCSP response from {} (nextUpdate={})", url,
+                                nextUpdate);
                         continue;
                     }
 
@@ -201,8 +203,7 @@ public class PkiRevocationValidator {
                                 respBytes,
                                 null,
                                 nextUpdate,
-                                "OCSP status GOOD from " + url
-                        );
+                                "OCSP status GOOD from " + url);
                     }
                     if (status instanceof RevokedStatus revokedStatus) {
                         return new RevocationEvidence(
@@ -211,8 +212,7 @@ public class PkiRevocationValidator {
                                 respBytes,
                                 null,
                                 nextUpdate,
-                                "OCSP status REVOKED at " + revokedStatus.getRevocationTime() + " from " + url
-                        );
+                                "OCSP status REVOKED at " + revokedStatus.getRevocationTime() + " from " + url);
                     }
                 } catch (Exception ex) {
                     log.debug("[PkiRevocationValidator] OCSP query to {} failed: {}", url, ex.getMessage());
@@ -260,8 +260,7 @@ public class PkiRevocationValidator {
                             null,
                             crlBytes,
                             nextUpdate,
-                            "Certificate revoked in CRL from " + url
-                    );
+                            "Certificate revoked in CRL from " + url);
                 }
                 return new RevocationEvidence(
                         RevocationStatus.NOT_REVOKED,
@@ -269,8 +268,7 @@ public class PkiRevocationValidator {
                         null,
                         crlBytes,
                         nextUpdate,
-                        "Certificate not revoked in CRL from " + url
-                );
+                        "Certificate not revoked in CRL from " + url);
             } catch (Exception ex) {
                 log.debug("[PkiRevocationValidator] CRL endpoint {} unreachable: {}", url, ex.getMessage());
             }
@@ -298,7 +296,8 @@ public class PkiRevocationValidator {
         }
     }
 
-    private SingleResp findMatchingSingleResp(BasicOCSPResp basicResp, CertificateID requestedId, BigInteger serialNumber) {
+    private SingleResp findMatchingSingleResp(BasicOCSPResp basicResp, CertificateID requestedId,
+            BigInteger serialNumber) {
         for (SingleResp sr : basicResp.getResponses()) {
             if (sr.getCertID() == null) {
                 continue;
@@ -318,7 +317,8 @@ public class PkiRevocationValidator {
         }
         if (candidates != null) {
             for (X509Certificate candidate : candidates) {
-                if (candidate == null || !Objects.equals(cert.getIssuerX500Principal(), candidate.getSubjectX500Principal())) {
+                if (candidate == null
+                        || !Objects.equals(cert.getIssuerX500Principal(), candidate.getSubjectX500Principal())) {
                     continue;
                 }
                 try {
@@ -334,9 +334,18 @@ public class PkiRevocationValidator {
                 byte[] caBytes = httpGet(url);
                 if (caBytes != null && caBytes.length > 0) {
                     CertificateFactory cf = CertificateFactory.getInstance("X.509");
-                    X509Certificate downloaded = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(caBytes));
-                    cert.verify(downloaded.getPublicKey());
-                    return downloaded;
+                    for (java.security.cert.Certificate parsed : cf
+                            .generateCertificates(new ByteArrayInputStream(caBytes))) {
+                        if (parsed instanceof X509Certificate downloaded
+                                && Objects.equals(cert.getIssuerX500Principal(),
+                                        downloaded.getSubjectX500Principal())) {
+                            try {
+                                cert.verify(downloaded.getPublicKey());
+                                return downloaded;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
                 }
             } catch (Exception ignored) {
             }

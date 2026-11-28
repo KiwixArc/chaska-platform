@@ -1,5 +1,6 @@
 package org.com.platform.chaska.audittrail.domain.services;
 
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
@@ -7,9 +8,11 @@ import org.springframework.stereotype.Component;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -17,9 +20,10 @@ import java.util.UUID;
 /**
  * Deterministic HMAC-SHA256 cryptographic engine for Project Ch'asca's immutable audit trail.
  * <p>
- * Concatenates canonical event attributes with escaped field delimiters and computes/verifies the
- * sequential {@code row_signature} chained to {@code previous_row_signature} (starting from
- * {@link #GENESIS_SIGNATURE}), ensuring tamper-evidence against direct database modifications.
+ * Serializes canonical event attributes using length-prefixed UTF-8 framing (v3) and computes/verifies
+ * the sequential {@code row_signature} chained to {@code previous_row_signature} (starting from
+ * {@link #GENESIS_SIGNATURE}), ensuring tamper-evidence against direct database modifications,
+ * delimiter boundary collisions, and post-hoc whitespace malleability.
  */
 @Component
 public class RowSignatureEngine {
@@ -32,7 +36,29 @@ public class RowSignatureEngine {
     public static final Object AUDIT_CHAIN_LOCK = new Object();
 
     /**
-     * Escapes delimiter characters so untrusted payloads cannot spoof field boundaries in the canonical string.
+     * Length-prefixes a field using its exact UTF-8 byte count without trimming so that neither
+     * delimiter/boundary collisions nor trailing whitespace padding can collide with another record.
+     */
+    public static String lengthPrefixedField(String value) {
+        String safe = value == null ? "" : value;
+        int byteLen = safe.getBytes(StandardCharsets.UTF_8).length;
+        return byteLen + ":" + safe;
+    }
+
+    /**
+     * Constant-time case-insensitive hex string comparison backed by {@link MessageDigest#isEqual}.
+     */
+    public static boolean constantTimeHexEquals(String a, String b) {
+        if (a == null || b == null || a.isBlank() || b.isBlank()) {
+            return false;
+        }
+        byte[] aBytes = a.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+        byte[] bBytes = b.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+        return MessageDigest.isEqual(aBytes, bBytes);
+    }
+
+    /**
+     * Escapes delimiter characters so untrusted payloads cannot spoof field boundaries in v2 canonical strings.
      */
     public String escapeCanonicalField(String value) {
         if (value == null) {
@@ -46,10 +72,40 @@ public class RowSignatureEngine {
     }
 
     /**
-     * Builds the deterministic canonical string with escaped field boundaries:
-     * event_timestamp | actor_id | ip_address | event_type_code | action_payload | resource_type | resource_id | file_hash | previous_row_signature
+     * Builds the deterministic v3 length-prefixed UTF-8 canonical string:
+     * v3 | lp(event_timestamp) | lp(actor_id) | lp(ip_address) | lp(event_type_code) | lp(action_payload) | lp(resource_type) | lp(resource_id) | lp(file_hash) | lp(previous_row_signature)
      */
     public String buildCanonicalRecord(
+            LocalDateTime eventTimestamp,
+            UUID actorId,
+            String ipAddress,
+            String eventTypeCode,
+            String actionPayload,
+            ResourceType resourceType,
+            String resourceId,
+            String fileHash,
+            String previousRowSignature
+    ) {
+        return String.join("|",
+                "v3",
+                lengthPrefixedField(String.valueOf(eventTimestamp)),
+                lengthPrefixedField(String.valueOf(actorId != null ? actorId : new UUID(0L, 0L))),
+                lengthPrefixedField(ipAddress != null ? ipAddress : "0.0.0.0"),
+                lengthPrefixedField(eventTypeCode != null ? eventTypeCode : "UNKNOWN"),
+                lengthPrefixedField(actionPayload),
+                lengthPrefixedField(String.valueOf(resourceType != null ? resourceType : ResourceType.DOCUMENT)),
+                lengthPrefixedField(resourceId),
+                lengthPrefixedField(fileHash),
+                lengthPrefixedField((previousRowSignature != null && !previousRowSignature.isBlank())
+                        ? previousRowSignature.trim()
+                        : GENESIS_SIGNATURE)
+        );
+    }
+
+    /**
+     * Builds the v2 pipe-escaped canonical string for backward-compatible verification of pre-existing v2 log rows.
+     */
+    public String buildEscapedV2CanonicalRecord(
             LocalDateTime eventTimestamp,
             UUID actorId,
             String ipAddress,
@@ -121,18 +177,18 @@ public class RowSignatureEngine {
     }
 
     /**
-     * Verifies that the provided signature matches the recalculated HMAC over the canonical record.
+     * Verifies in constant time that the provided signature matches the recalculated HMAC over the canonical record.
      */
     public boolean verifySignature(String secretKey, String canonicalRecord, String existingSignature) {
         if (existingSignature == null || existingSignature.isBlank() || secretKey == null || secretKey.isBlank()) {
             return false;
         }
         String calculated = calculateSignature(secretKey, canonicalRecord);
-        return existingSignature.equalsIgnoreCase(calculated);
+        return constantTimeHexEquals(existingSignature, calculated);
     }
 
     /**
-     * Builds the canonical string sealed by HMAC-SHA256 for external WORM audit trust anchors.
+     * Builds the length-prefixed canonical string (anchor-v2) sealed by HMAC-SHA256 for external WORM audit trust anchors.
      */
     public static String buildAnchorCanonicalPayload(
             long logId,
@@ -140,7 +196,74 @@ public class RowSignatureEngine {
             String latestRowSignature,
             String timestampUtc
     ) {
+        return String.join("|",
+                "anchor-v2",
+                lengthPrefixedField(String.valueOf(logId)),
+                lengthPrefixedField(String.valueOf(count)),
+                lengthPrefixedField(latestRowSignature),
+                lengthPrefixedField(timestampUtc)
+        );
+    }
+
+    /**
+     * Builds the legacy (v1) anchor canonical string for backward-compatible verification of pre-existing MinIO anchors.
+     */
+    public static String buildLegacyAnchorCanonicalPayload(
+            long logId,
+            long count,
+            String latestRowSignature,
+            String timestampUtc
+    ) {
         return logId + "|" + count + "|" + (latestRowSignature != null ? latestRowSignature : "") + "|" + timestampUtc;
+    }
+
+    /**
+     * Verifies an external {@link AuditTrustAnchor} HMAC seal against anchor-v2 first, falling back to legacy v1 framing.
+     */
+    public boolean verifyAnchorSignature(String secretKey, AuditTrustAnchor anchor) {
+        if (anchor == null
+                || anchor.anchorHmacSeal() == null
+                || anchor.anchorHmacSeal().isBlank()
+                || secretKey == null
+                || secretKey.isBlank()) {
+            return false;
+        }
+        String v2Payload = buildAnchorCanonicalPayload(
+                anchor.logId(),
+                anchor.count(),
+                anchor.latestRowSignature(),
+                anchor.timestampUtc()
+        );
+        if (verifySignature(secretKey, v2Payload, anchor.anchorHmacSeal())) {
+            return true;
+        }
+        String legacyPayload = buildLegacyAnchorCanonicalPayload(
+                anchor.logId(),
+                anchor.count(),
+                anchor.latestRowSignature(),
+                anchor.timestampUtc()
+        );
+        return verifySignature(secretKey, legacyPayload, anchor.anchorHmacSeal());
+    }
+
+    /**
+     * Builds the length-prefixed canonical string (alert-v1) sealed by HMAC-SHA256 for out-of-band forensic tamper alerts.
+     */
+    public static String buildAlertCanonicalPayload(
+            String alertId,
+            String detectedAtUtc,
+            String failureClassification,
+            int observedRowCount,
+            String compromisedIdsCsv
+    ) {
+        return String.join("|",
+                "alert-v1",
+                lengthPrefixedField(alertId),
+                lengthPrefixedField(detectedAtUtc),
+                lengthPrefixedField(failureClassification),
+                lengthPrefixedField(String.valueOf(observedRowCount)),
+                lengthPrefixedField(compromisedIdsCsv)
+        );
     }
 
     /**

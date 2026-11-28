@@ -68,6 +68,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -77,6 +81,7 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.text.Normalizer;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -94,6 +99,14 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import org.bouncycastle.asn1.ASN1InputStream;
+import org.bouncycastle.asn1.ASN1OctetString;
+import org.bouncycastle.asn1.x509.AccessDescription;
+import org.bouncycastle.asn1.x509.AuthorityInformationAccess;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
 
 /**
  * Apache PDFBox 3.x infrastructure adapter that embeds an institutional visual digital
@@ -123,6 +136,11 @@ public class PdfBoxSignatureStampRendererAdapter implements PdfSignatureStampRen
 
     private final String trustStorePath;
     private final String trustStorePassword;
+    private final ConcurrentMap<String, List<X509Certificate>> aiaIssuerCache = new ConcurrentHashMap<>();
+    private final HttpClient aiaHttpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofMillis(3000))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
 
     public PdfBoxSignatureStampRendererAdapter() {
         this("", "");
@@ -496,6 +514,9 @@ public class PdfBoxSignatureStampRendererAdapter implements PdfSignatureStampRen
             }
             X509Certificate next = findMatchingIssuer(current, issuer, trustStoreCerts);
             if (next == null) {
+                next = fetchIssuerViaAia(current, issuer);
+            }
+            if (next == null) {
                 break;
             }
             try {
@@ -510,6 +531,80 @@ public class PdfBoxSignatureStampRendererAdapter implements PdfSignatureStampRen
             current = next;
         }
         return chain;
+    }
+
+    private X509Certificate fetchIssuerViaAia(X509Certificate cert, X500Principal expectedIssuer) {
+        if (cert == null || expectedIssuer == null) {
+            return null;
+        }
+        for (String url : extractCaIssuersUrls(cert)) {
+            List<X509Certificate> candidates = aiaIssuerCache.computeIfAbsent(url, this::downloadCertificatesFromAiaUrl);
+            for (X509Certificate candidate : candidates) {
+                if (!expectedIssuer.equals(candidate.getSubjectX500Principal())) {
+                    continue;
+                }
+                try {
+                    cert.verify(candidate.getPublicKey());
+                    return candidate;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private List<X509Certificate> downloadCertificatesFromAiaUrl(String url) {
+        List<X509Certificate> result = new ArrayList<>();
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url))
+                    .timeout(Duration.ofMillis(3000))
+                    .GET()
+                    .build();
+            HttpResponse<byte[]> resp = aiaHttpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 0) {
+                CertificateFactory cf = CertificateFactory.getInstance("X.509");
+                for (Certificate c : cf.generateCertificates(new ByteArrayInputStream(resp.body()))) {
+                    if (c instanceof X509Certificate x509) {
+                        result.add(x509);
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("[PdfBoxSignatureStampRendererAdapter] AIA caIssuers fetch failed for {}: {}", url, ex.getMessage());
+        }
+        return result;
+    }
+
+    private List<String> extractCaIssuersUrls(X509Certificate cert) {
+        List<String> urls = new ArrayList<>();
+        try {
+            byte[] extValue = cert.getExtensionValue(Extension.authorityInfoAccess.getId());
+            if (extValue == null) {
+                return urls;
+            }
+            try (ASN1InputStream asn1In = new ASN1InputStream(extValue)) {
+                ASN1Primitive octets = asn1In.readObject();
+                if (octets instanceof ASN1OctetString octetString) {
+                    try (ASN1InputStream aiaIn = new ASN1InputStream(octetString.getOctets())) {
+                        AuthorityInformationAccess aia = AuthorityInformationAccess.getInstance(aiaIn.readObject());
+                        for (AccessDescription ad : aia.getAccessDescriptions()) {
+                            if (AccessDescription.id_ad_caIssuers.equals(ad.getAccessMethod())
+                                    && ad.getAccessLocation() != null
+                                    && ad.getAccessLocation().getTagNo() == GeneralName.uniformResourceIdentifier) {
+                                String uri = ad.getAccessLocation().getName().toString();
+                                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                                    urls.add(uri);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("[PdfBoxSignatureStampRendererAdapter] Unable to parse AIA caIssuers: {}", ex.getMessage());
+        }
+        return urls;
     }
 
     @Override

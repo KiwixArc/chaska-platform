@@ -1,6 +1,7 @@
 package org.com.platform.chaska.signatureengine.application.internal.queryservices.summary;
 
 import lombok.extern.slf4j.Slf4j;
+import org.com.platform.chaska.shared.infrastructure.observability.ServerTimingContext;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.acl.DocumentManagementExternalService;
 import org.com.platform.chaska.signatureengine.application.internal.outboundservices.pdf.PdfForensicAnalyzerPort;
 import org.com.platform.chaska.signatureengine.domain.model.aggregates.DigitalSignatureRecord;
@@ -43,8 +44,7 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
             CertificateValidityService certificateValidityService,
             TimeStampingService timeStampingService,
             DocumentIntegrityComparisonService documentIntegrityComparisonService,
-            DigitalSignatureRecordRepository digitalSignatureRecordRepository
-    ) {
+            DigitalSignatureRecordRepository digitalSignatureRecordRepository) {
         this(
                 signatureSlotQueryService,
                 certificateValidityService,
@@ -52,8 +52,7 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
                 documentIntegrityComparisonService,
                 digitalSignatureRecordRepository,
                 null,
-                null
-        );
+                null);
     }
 
     @Autowired
@@ -64,8 +63,7 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
             DocumentIntegrityComparisonService documentIntegrityComparisonService,
             DigitalSignatureRecordRepository digitalSignatureRecordRepository,
             @Autowired(required = false) DocumentManagementExternalService documentManagementExternalService,
-            @Autowired(required = false) PdfForensicAnalyzerPort pdfForensicAnalyzerPort
-    ) {
+            @Autowired(required = false) PdfForensicAnalyzerPort pdfForensicAnalyzerPort) {
         this.signatureSlotQueryService = signatureSlotQueryService;
         this.certificateValidityService = certificateValidityService;
         this.timeStampingService = timeStampingService;
@@ -77,8 +75,8 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
 
     @Override
     public DocumentViewerSummaryReport getViewerSummary(UUID documentVersionId, String optionalCertificatePem) {
-        DocumentSignatureStatusReport signatureStatus = signatureSlotQueryService
-                .evaluateDocumentSignatureStatus(documentVersionId);
+        DocumentSignatureStatusReport signatureStatus = ServerTimingContext.measure("slot_scan",
+                () -> signatureSlotQueryService.evaluateDocumentSignatureStatus(documentVersionId));
         DocumentValidityReport documentValidity = certificateValidityService
                 .evaluateDocumentValidity(documentVersionId);
 
@@ -93,8 +91,7 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
         } else {
             for (DigitalSignatureRecord record : records) {
                 certificateValidities.add(
-                        certificateValidityService.evaluateSignatureRecordCertificate(record, optionalCertificatePem)
-                );
+                        certificateValidityService.evaluateSignatureRecordCertificate(record, optionalCertificatePem));
             }
         }
 
@@ -102,10 +99,11 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
                 ? timeStampingService.checkTsaReadiness()
                 : timeStampingService.evaluateRecordTimestamp(records.get(records.size() - 1));
 
-        DocumentIntegrityComparisonReport integrityComparison = documentIntegrityComparisonService
-                .compareDocumentIntegrity(documentVersionId);
+        DocumentIntegrityComparisonReport integrityComparison = ServerTimingContext.measure("s3_integrity",
+                () -> documentIntegrityComparisonService.compareDocumentIntegrity(documentVersionId));
 
-        PdfForensicAnalysisReport forensicReport = runForensicPdfAnalysis(documentVersionId);
+        PdfForensicAnalysisReport forensicReport = ServerTimingContext.measure("forensic_parse",
+                () -> runForensicPdfAnalysis(documentVersionId));
 
         return new DocumentViewerSummaryReport(
                 signatureStatus,
@@ -114,8 +112,7 @@ public class DocumentVerificationSummaryServiceImpl implements DocumentVerificat
                 tsaStatus,
                 integrityComparison,
                 forensicReport.embeddedSignatures(),
-                forensicReport.visualForgeryWarnings()
-        );
+                forensicReport.visualForgeryWarnings());
     }
 
     private PdfForensicAnalysisReport runForensicPdfAnalysis(UUID documentVersionId) {

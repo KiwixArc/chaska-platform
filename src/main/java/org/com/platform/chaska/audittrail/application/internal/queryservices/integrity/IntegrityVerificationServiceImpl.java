@@ -1,17 +1,17 @@
 package org.com.platform.chaska.audittrail.application.internal.queryservices.integrity;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.com.platform.chaska.audittrail.application.internal.outboundservices.alert.AuditTamperAlertPort;
 import org.com.platform.chaska.audittrail.application.internal.outboundservices.storage.AuditAnchorStoragePort;
 import org.com.platform.chaska.audittrail.application.internal.outboundservices.tsa.AuditAnchorTsaPort;
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
 import org.com.platform.chaska.audittrail.domain.model.services.IntegrityVerificationService;
-import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditEventMessage;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditIntegrityReport;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTamperAlert;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
-import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
-import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
 import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,14 +31,15 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * Automated batch process and on-demand verification service that sequentially recalculates
- * the HMAC-SHA256 signature of every audit log row. Detects any direct DBA/SQL console tampering.
+ * the HMAC-SHA256 signature of every audit log row. Detects any direct DBA/SQL console tampering
+ * and emits out-of-band forensic alerts without mutating {@code immutable_audit_logs}.
  */
 @Slf4j
 @Service
@@ -46,8 +47,10 @@ import java.util.UUID;
 public class IntegrityVerificationServiceImpl implements IntegrityVerificationService {
 
     private static final RowSignatureEngine SIGNATURE_ENGINE = new RowSignatureEngine();
+    private static final ObjectMapper ALERT_OBJECT_MAPPER = new ObjectMapper();
 
     private final ImmutableAuditLogRepository immutableAuditLogRepository;
+    @SuppressWarnings("unused")
     private final AuditTrailContextFacade auditTrailContextFacade;
 
     @Value("${security.audit.hmac-secret:ChaskaZeroTrustHmacSecretKey2026!}")
@@ -56,6 +59,9 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
     @Value("${security.audit.anchor-path:.context/audit-anchors/latest-audit-anchor.json}")
     private String anchorFilePath;
 
+    @Value("${security.audit.alert-path:.context/audit-alerts/latest-tamper-alert.json}")
+    private String alertFilePath;
+
     @Autowired(required = false)
     private Environment environment;
 
@@ -63,16 +69,17 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
     private AuditAnchorStoragePort auditAnchorStoragePort;
 
     @Autowired(required = false)
-    private AuditQueueProducer auditQueueProducer;
+    private AuditTamperAlertPort auditTamperAlertPort;
 
     @Autowired(required = false)
     private AuditAnchorTsaPort auditAnchorTsaPort;
 
     /**
-     * Constructs the integrity verification service with audit repository and ACL facade.
+     * Constructs the integrity verification service with audit repository and legacy ACL facade parameter
+     * preserved for constructor compatibility.
      *
      * @param immutableAuditLogRepository repository for reading ordered {@link ImmutableAuditLog} rows
-     * @param auditTrailContextFacade     ACL facade used to emit tampering incident events
+     * @param auditTrailContextFacade     retained for backwards-compatible construction; not invoked during verification
      */
     public IntegrityVerificationServiceImpl(
             ImmutableAuditLogRepository immutableAuditLogRepository,
@@ -90,8 +97,9 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
     /**
      * Sequentially verifies the entire {@link ImmutableAuditLog} hash chain from genesis to the
      * latest entry: validates each backward {@code previousRowSignature} link, recalculates every
-     * row's HMAC-SHA256 signature, emits an {@code INTEGRITY_TAMPERING_DETECTED} alert if any
-     * discrepancy is found, and persists an external HMAC-sealed trust anchor when clean.
+     * row's HMAC-SHA256 signature, emits an out-of-band {@link AuditTamperAlert} if any discrepancy
+     * is found (without mutating {@code immutable_audit_logs}), and persists an external HMAC-sealed
+     * trust anchor when clean.
      *
      * @return {@link AuditIntegrityReport} summarizing record count, tamper flag, and diagnostics
      */
@@ -111,15 +119,19 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
         for (int i = 0; i < allLogs.size(); i++) {
             ImmutableAuditLog logEntry = allLogs.get(i);
 
-            // 1. Check backward chain link to previous row
+            // 1. Check backward chain link to previous row (constant-time)
             if (i == 0) {
-                if (!RowSignatureEngine.GENESIS_SIGNATURE.equalsIgnoreCase(logEntry.getPreviousRowSignature())) {
+                if (!RowSignatureEngine.constantTimeHexEquals(
+                        RowSignatureEngine.GENESIS_SIGNATURE,
+                        logEntry.getPreviousRowSignature())) {
                     compromisedLogIds.add(logEntry.getLogId());
                     diagnosticDetails.add(String.format("Log ID %d: Genesis signature corrupted. Found '%s'",
                             logEntry.getLogId(), logEntry.getPreviousRowSignature()));
                 }
             } else {
-                if (!expectedPreviousSignature.equalsIgnoreCase(logEntry.getPreviousRowSignature())) {
+                if (!RowSignatureEngine.constantTimeHexEquals(
+                        expectedPreviousSignature,
+                        logEntry.getPreviousRowSignature())) {
                     compromisedLogIds.add(logEntry.getLogId());
                     diagnosticDetails.add(String.format("Log ID %d: Broken chain link. Expected previous '%s' but found '%s'",
                             logEntry.getLogId(), expectedPreviousSignature, logEntry.getPreviousRowSignature()));
@@ -139,59 +151,49 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
             expectedPreviousSignature = logEntry.getRowSignature();
         }
 
-        boolean isTampered = !compromisedLogIds.isEmpty();
+        boolean rowOrChainCorrupted = !compromisedLogIds.isEmpty();
+        boolean anchorTampered = false;
+        Long anchoredCount = null;
+        Long anchorLogId = null;
 
         // 3. Anti-truncation & chain-replacement verification against external WORM trust anchor
         if (auditAnchorStoragePort != null) {
             Optional<AuditTrustAnchor> latestAnchorOpt = auditAnchorStoragePort.loadLatestAnchor();
             if (latestAnchorOpt.isPresent()) {
                 AuditTrustAnchor anchor = latestAnchorOpt.get();
-                boolean anchorTampered = verifyAgainstExternalAnchor(anchor, allLogs, diagnosticDetails);
-                if (anchorTampered) {
-                    isTampered = true;
-                    if (!compromisedLogIds.contains(anchor.logId())) {
-                        compromisedLogIds.add(anchor.logId());
-                    }
+                anchoredCount = anchor.count();
+                anchorLogId = anchor.logId();
+                anchorTampered = verifyAgainstExternalAnchor(anchor, allLogs, diagnosticDetails);
+                if (anchorTampered && !compromisedLogIds.contains(anchor.logId())) {
+                    compromisedLogIds.add(anchor.logId());
                 }
             }
         }
 
+        boolean isTampered = rowOrChainCorrupted || anchorTampered;
         LocalDateTime verifiedAtUtc = LocalDateTime.now(ZoneOffset.UTC);
 
         if (isTampered) {
-            log.error("[SECURITY_CRITICAL] Audit trail integrity COMPROMISED! Tampered log IDs: {}. Diagnostics: {}",
-                    compromisedLogIds, diagnosticDetails);
-
-            String tamperingPayload = String.format("Tampered logs detected: %s | %s",
-                    compromisedLogIds, String.join("; ", diagnosticDetails));
-            if (auditQueueProducer != null) {
-                auditQueueProducer.recordSynchronous(new AuditEventMessage(
-                        new UUID(0L, 0L),
-                        "127.0.0.1",
-                        "INTEGRITY_TAMPERING_DETECTED",
-                        tamperingPayload,
-                        ResourceType.AUDIT_TRAIL,
-                        "SECURITY_SYSTEM",
-                        null,
-                        verifiedAtUtc,
-                        "SYSTEM",
-                        "FAILURE",
-                        null,
-                        null,
-                        null,
-                        null
-                ));
-            } else if (auditTrailContextFacade != null) {
-                auditTrailContextFacade.recordSecurityEvent(
-                        new UUID(0L, 0L),
-                        "127.0.0.1",
-                        "INTEGRITY_TAMPERING_DETECTED",
-                        tamperingPayload,
-                        ResourceType.AUDIT_TRAIL,
-                        "SECURITY_SYSTEM",
-                        null
-                );
+            String failureClassification;
+            if (rowOrChainCorrupted && anchorTampered) {
+                failureClassification = "COMPOUND_TAMPERING";
+            } else if (anchorTampered) {
+                failureClassification = "TAIL_TRUNCATION_OR_REPLACEMENT";
+            } else {
+                failureClassification = "CORRUPTED_ROW";
             }
+
+            log.error("[SECURITY_CRITICAL] Audit trail integrity COMPROMISED! Classification: {}. Tampered log IDs: {}. Diagnostics: {}",
+                    failureClassification, compromisedLogIds, diagnosticDetails);
+
+            emitOutOfBandTamperAlert(
+                    failureClassification,
+                    allLogs.size(),
+                    anchoredCount,
+                    anchorLogId,
+                    compromisedLogIds,
+                    diagnosticDetails
+            );
         } else {
             log.info("[IntegrityVerificationService] Audit trail verified cleanly. {} records validated with 0 discrepancies.",
                     allLogs.size());
@@ -211,23 +213,83 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
         );
     }
 
+    private void emitOutOfBandTamperAlert(
+            String failureClassification,
+            int observedRowCount,
+            Long anchoredCount,
+            Long anchorLogId,
+            List<Long> compromisedLogIds,
+            List<String> diagnosticDetails
+    ) {
+        String alertId = UUID.randomUUID().toString();
+        String detectedAtUtc = Instant.now().toString();
+        String compromisedIdsCsv = compromisedLogIds.stream()
+                .map(String::valueOf)
+                .collect(Collectors.joining(","));
+        String alertCanonicalPayload = RowSignatureEngine.buildAlertCanonicalPayload(
+                alertId,
+                detectedAtUtc,
+                failureClassification,
+                observedRowCount,
+                compromisedIdsCsv
+        );
+        String alertHmacSeal = (auditHmacSecret != null && !auditHmacSecret.isBlank())
+                ? SIGNATURE_ENGINE.calculateSignature(auditHmacSecret, alertCanonicalPayload)
+                : "";
+
+        AuditTamperAlert alert = new AuditTamperAlert(
+                alertId,
+                detectedAtUtc,
+                failureClassification,
+                observedRowCount,
+                anchoredCount,
+                anchorLogId,
+                compromisedLogIds,
+                diagnosticDetails,
+                alertHmacSeal
+        );
+
+        if (auditTamperAlertPort != null) {
+            auditTamperAlertPort.emitTamperAlert(alert);
+            return;
+        }
+
+        log.error("[FORENSIC_OUT_OF_BAND_ALERT] Audit trail tampering detected (no AuditTamperAlertPort bean)! "
+                        + "alertId={}, classification={}, observedRowCount={}, anchoredCount={}, anchorLogId={}, "
+                        + "compromisedLogIds={}, seal={}, details={}",
+                alert.alertId(),
+                alert.failureClassification(),
+                alert.observedRowCount(),
+                alert.anchoredCount(),
+                alert.anchorLogId(),
+                alert.compromisedLogIds(),
+                alert.alertHmacSeal(),
+                alert.diagnosticDetails());
+        writeFallbackAlertFile(alert);
+    }
+
+    private void writeFallbackAlertFile(AuditTamperAlert alert) {
+        try {
+            String resolvedPath = (alertFilePath != null && !alertFilePath.isBlank())
+                    ? alertFilePath
+                    : ".context/audit-alerts/latest-tamper-alert.json";
+            Path target = Path.of(resolvedPath);
+            if (target.getParent() != null) {
+                Files.createDirectories(target.getParent());
+            }
+            String json = ALERT_OBJECT_MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(alert);
+            Files.writeString(target, json, StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            log.warn("[IntegrityVerificationService] Could not persist fallback tamper alert file: {}", ex.getMessage());
+        }
+    }
+
     private boolean verifyAgainstExternalAnchor(
             AuditTrustAnchor anchor,
             List<ImmutableAuditLog> allLogs,
             List<String> diagnosticDetails
     ) {
-        String expectedPayload = RowSignatureEngine.buildAnchorCanonicalPayload(
-                anchor.logId(),
-                anchor.count(),
-                anchor.latestRowSignature(),
-                anchor.timestampUtc()
-        );
-        String expectedSeal = SIGNATURE_ENGINE.calculateSignature(auditHmacSecret, expectedPayload);
-        byte[] expectedBytes = expectedSeal.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
-        byte[] actualBytes = anchor.anchorHmacSeal() != null
-                ? anchor.anchorHmacSeal().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8)
-                : new byte[0];
-        if (!MessageDigest.isEqual(expectedBytes, actualBytes)) {
+        if (!SIGNATURE_ENGINE.verifyAnchorSignature(auditHmacSecret, anchor)) {
             diagnosticDetails.add(String.format(
                     "TAIL_TRUNCATION_OR_REPLACEMENT: External trust anchor HMAC seal mismatch for logId=%d",
                     anchor.logId()
@@ -246,11 +308,7 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
                 .findFirst()
                 .orElse(null);
         if (anchoredEntry == null
-                || anchor.latestRowSignature() == null
-                || !MessageDigest.isEqual(
-                        anchor.latestRowSignature().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8),
-                        (anchoredEntry.getRowSignature() != null ? anchoredEntry.getRowSignature().toLowerCase(Locale.ROOT) : "")
-                                .getBytes(StandardCharsets.UTF_8))) {
+                || !RowSignatureEngine.constantTimeHexEquals(anchor.latestRowSignature(), anchoredEntry.getRowSignature())) {
             diagnosticDetails.add(String.format(
                     "TAIL_TRUNCATION_OR_REPLACEMENT: Anchored logId=%d missing or rowSignature mismatch against WORM anchor",
                     anchor.logId()
@@ -308,8 +366,12 @@ public class IntegrityVerificationServiceImpl implements IntegrityVerificationSe
             String resolvedPath = (anchorFilePath != null && !anchorFilePath.isBlank())
                     ? anchorFilePath
                     : ".context/audit-anchors/latest-audit-anchor.json";
-            String anchorPayload = verifiedAtUtc + "|" + totalRecordsChecked + "|"
-                    + latestLog.getLogId() + "|" + latestLog.getRowSignature();
+            String anchorPayload = RowSignatureEngine.buildAnchorCanonicalPayload(
+                    latestLog.getLogId(),
+                    totalRecordsChecked,
+                    latestLog.getRowSignature(),
+                    verifiedAtUtc.toString()
+            );
             String anchorSeal = (auditHmacSecret != null && !auditHmacSecret.isBlank())
                     ? SIGNATURE_ENGINE.calculateSignature(auditHmacSecret, anchorPayload)
                     : "";
