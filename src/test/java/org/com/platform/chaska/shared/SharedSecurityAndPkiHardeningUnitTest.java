@@ -135,6 +135,37 @@ class SharedSecurityAndPkiHardeningUnitTest {
     }
 
     @Test
+    @DisplayName("SigningIntentService must load PKCS#8 Ed25519 private keys wrapped in quotes or PEM headers")
+    void signingIntentServiceParsesQuotedAndPemWrappedPrivateKey() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("Ed25519");
+        KeyPair pair = kpg.generateKeyPair();
+        String expectedPubBase64 = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
+        String rawPrivBase64 = Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded());
+
+        String quotedKey = "\"" + rawPrivBase64 + "\"";
+        String pemKey = "'-----BEGIN PRIVATE KEY-----\\n" + rawPrivBase64 + "\\n-----END PRIVATE KEY-----'";
+
+        SigningIntentService quotedService = new SigningIntentService(quotedKey);
+        SigningIntentService pemService = new SigningIntentService(pemKey);
+
+        assertThat(quotedService.getPublicKeyBase64()).isEqualTo(expectedPubBase64);
+        assertThat(pemService.getPublicKeyBase64()).isEqualTo(expectedPubBase64);
+
+        SigningIntentPayload payload = new SigningIntentPayload(
+                UUID.randomUUID(),
+                "SIGN_AUTH_CHALLENGE",
+                null,
+                "b".repeat(64),
+                "Autenticacion Zero Trust",
+                "AUTHENTICATION",
+                "23837036",
+                Instant.now().plusSeconds(180).toString()
+        );
+        SignedIntentEnvelope envelope = pemService.signIntent(payload);
+        assertThat(quotedService.verifyEnvelope(envelope)).isTrue();
+    }
+
+    @Test
     @DisplayName("PkiRevocationValidator fail-closed must reject unreachable OCSP/CRL certificates")
     void pkiRevocationValidatorFailClosedBehavior() throws Exception {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");

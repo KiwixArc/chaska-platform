@@ -114,11 +114,8 @@ public class SigningIntentService {
     private KeyPair initializeKeyPair(String configuredPrivateKeyBase64) {
         if (configuredPrivateKeyBase64 != null && !configuredPrivateKeyBase64.isBlank()) {
             try {
-                String cleaned = configuredPrivateKeyBase64.trim()
-                        .replace("-----BEGIN PRIVATE KEY-----", "")
-                        .replace("-----END PRIVATE KEY-----", "")
-                        .replaceAll("\\s+", "");
-                byte[] pkcs8Bytes = Base64.getDecoder().decode(cleaned);
+                String cleaned = normalizePrivateKeyBase64(configuredPrivateKeyBase64);
+                byte[] pkcs8Bytes = decodeBase64Flexible(cleaned);
                 KeyFactory kf = KeyFactory.getInstance(ALGORITHM);
                 PrivateKey priv = kf.generatePrivate(new PKCS8EncodedKeySpec(pkcs8Bytes));
 
@@ -128,7 +125,9 @@ public class SigningIntentService {
                 Ed25519PublicKeyParameters bcPub = bcPriv.generatePublicKey();
                 SubjectPublicKeyInfo pubInfo = SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(bcPub);
                 PublicKey pub = kf.generatePublic(new X509EncodedKeySpec(pubInfo.getEncoded()));
-                log.info("[SigningIntentService] Initialized persistent Ed25519 intent signing key (keyId={})", KEY_ID);
+                String pubBase64 = Base64.getEncoder().encodeToString(pub.getEncoded());
+                log.info("[SigningIntentService] Initialized persistent Ed25519 intent signing key (keyId={}, publicKey={})",
+                        KEY_ID, pubBase64);
                 return new KeyPair(pub, priv);
             } catch (Exception ex) {
                 throw new IllegalStateException("Invalid security.signing-intent.private-key-base64 configuration", ex);
@@ -137,10 +136,35 @@ public class SigningIntentService {
         try {
             KeyPairGenerator kpg = KeyPairGenerator.getInstance(ALGORITHM);
             KeyPair ephemeral = kpg.generateKeyPair();
-            log.info("[SigningIntentService] Generated ephemeral Ed25519 key pair for signing intents (dev/test mode)");
+            String ephemeralPubBase64 = Base64.getEncoder().encodeToString(ephemeral.getPublic().getEncoded());
+            log.warn(
+                    "[SigningIntentService] SECURITY_SIGNING_INTENT_PRIVATE_KEY_BASE64 is not configured; generated ephemeral Ed25519 key pair (keyId={}, publicKey={}). KILLAgent clients with a pinned BACKEND_INTENT_PUBLIC_KEY will reject signingIntent envelopes until SECURITY_SIGNING_INTENT_PRIVATE_KEY_BASE64 is configured.",
+                    KEY_ID, ephemeralPubBase64);
             return ephemeral;
         } catch (Exception ex) {
             throw new IllegalStateException("Ed25519 KeyPairGenerator is unavailable in this JVM", ex);
+        }
+    }
+
+    private static String normalizePrivateKeyBase64(String raw) {
+        String trimmed = raw.trim();
+        if (trimmed.length() >= 2 && ((trimmed.startsWith("\"") && trimmed.endsWith("\""))
+                || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        return trimmed
+                .replace("\\r", "")
+                .replace("\\n", "")
+                .replace("-----BEGIN PRIVATE KEY-----", "")
+                .replace("-----END PRIVATE KEY-----", "")
+                .replaceAll("\\s+", "");
+    }
+
+    private static byte[] decodeBase64Flexible(String base64) {
+        try {
+            return Base64.getDecoder().decode(base64);
+        } catch (IllegalArgumentException ignored) {
+            return Base64.getUrlDecoder().decode(base64);
         }
     }
 }
