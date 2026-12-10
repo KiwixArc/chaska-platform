@@ -137,6 +137,9 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
     @Value("${security.signature.strict-prepared-session:false}")
     private boolean strictPreparedSession = false;
 
+    @Value("${security.signature.require-cades-certificate:true}")
+    private boolean requireCadesCertificate = true;
+
     @Autowired(required = false)
     private SigningIntentService signingIntentService;
 
@@ -384,10 +387,10 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
 
     /**
      * Prepares an incremental PAdES {@code /Sig} dictionary
-     * ({@code /SubFilter /adbe.pkcs7.detached})
+     * ({@code /SubFilter /ETSI.CAdES.detached} in fail-closed mode)
      * with the visual institutional stamp and caches the
      * {@link PreparedPadesSignature} session so
-     * {@code KILLAgent} can sign the exact {@code /ByteRange} SHA-256 digest.
+     * {@code KILLAgent} can sign the exact CAdES {@code signedAttrs} SHA-256 digest.
      *
      * @param documentVersionId UUID of the target {@link DocumentVersion}
      * @param requestedSlotId   optional explicit {@link SignatureSlot} UUID
@@ -411,6 +414,12 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         DocumentVersionVerificationSnapshot snapshot = documentManagementExternalService
                 .fetchAuthorizedVersionForVerification(documentVersionId);
         validateVersionOpenAndUnsealed(snapshot);
+
+        if (requireCadesCertificate && (signerCertificatePem == null || signerCertificatePem.isBlank())) {
+            throw new ValidationException(
+                    "Missing mandatory signerCertificatePem: X.509 nonRepudiation (FIR) certificate is required to prepare a PAdES-BASELINE-LT (ETSI.CAdES.detached) signature under fail-closed policy",
+                    "Se requiere el certificado X.509 de no repudio (FIR) del DNIe para preparar una firma PAdES-BASELINE-LT (ETSI.CAdES.detached).");
+        }
 
         String expectedHash = snapshot.hashSha256() != null ? snapshot.hashSha256().trim().toLowerCase(Locale.ROOT)
                 : "";
@@ -445,6 +454,14 @@ public class SignatureSlotCommandServiceImpl implements SignatureSlotCommandServ
         X509Certificate signerCertificate = null;
         if (signerCertificatePem != null && !signerCertificatePem.isBlank()) {
             signerCertificate = parseAndValidateX509Certificate(signerCertificatePem, callerDni);
+        }
+        if (requireCadesCertificate) {
+            boolean[] keyUsage = signerCertificate != null ? signerCertificate.getKeyUsage() : null;
+            if (keyUsage == null || keyUsage.length <= 1 || !keyUsage[1]) {
+                throw new ValidationException(
+                        "X.509 certificate lacks mandatory nonRepudiation (keyUsage[1]=true) KeyUsage bit required to prepare a PAdES-BASELINE-LT (ETSI.CAdES.detached) signature",
+                        "El certificado X.509 presentado no incluye el atributo KeyUsage de no repudio (FIR / nonRepudiation) requerido para preparar una firma PAdES-BASELINE-LT (ETSI.CAdES.detached).");
+            }
         }
 
         DocumentVersion version = documentManagementExternalService

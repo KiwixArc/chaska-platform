@@ -31,7 +31,10 @@ import org.com.platform.chaska.shared.application.exceptions.ResourceNotFoundExc
 import org.com.platform.chaska.users.domain.model.aggregates.User;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,6 +44,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Read-only application query service implementing {@link RecordDocumentQueryService}.
@@ -50,7 +54,6 @@ import java.util.UUID;
  * {@code DOC_VIEWED}, {@code DOC_DOWNLOADED}, and {@code INTEGRITY_TAMPERING_DETECTED} audit events.
  */
 @Service
-@Transactional(readOnly = true)
 public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryService {
 
     private final RecordDocumentRepository recordDocumentRepository;
@@ -62,6 +65,7 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
     private final AuditTrailExternalService auditTrailExternalService;
     private final SignatureEngineExternalService signatureEngineExternalService;
     private final UsersExternalService usersExternalService;
+    private final TransactionTemplate readOnlyTransactionTemplate;
 
     /**
      * Convenience constructor preserving 7-argument unit test compatibility.
@@ -84,12 +88,43 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
                 iamExternalService,
                 auditTrailExternalService,
                 null,
+                null,
                 null
         );
     }
 
     /**
-     * Primary Spring-injected constructor wiring repositories, WORM storage port, ABAC guard, and ACL services.
+     * Convenience constructor preserving 9-argument unit test compatibility.
+     */
+    public RecordDocumentQueryServiceImpl(
+            RecordDocumentRepository recordDocumentRepository,
+            DocumentVersionRepository documentVersionRepository,
+            RecordRelationshipRepository recordRelationshipRepository,
+            DocumentStoragePort documentStoragePort,
+            DocumentAccessGuard documentAccessGuard,
+            IamExternalService iamExternalService,
+            AuditTrailExternalService auditTrailExternalService,
+            SignatureEngineExternalService signatureEngineExternalService,
+            UsersExternalService usersExternalService
+    ) {
+        this(
+                recordDocumentRepository,
+                documentVersionRepository,
+                recordRelationshipRepository,
+                documentStoragePort,
+                documentAccessGuard,
+                iamExternalService,
+                auditTrailExternalService,
+                signatureEngineExternalService,
+                usersExternalService,
+                null
+        );
+    }
+
+    /**
+     * Primary Spring-injected constructor wiring repositories, WORM storage port, ABAC guard,
+     * ACL services, and a dedicated read-only {@link TransactionTemplate} so audit outbox writes
+     * always execute strictly after the read transaction releases its JDBC connection.
      */
     @Autowired
     public RecordDocumentQueryServiceImpl(
@@ -101,7 +136,8 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
             IamExternalService iamExternalService,
             AuditTrailExternalService auditTrailExternalService,
             @Autowired(required = false) SignatureEngineExternalService signatureEngineExternalService,
-            @Autowired(required = false) UsersExternalService usersExternalService
+            @Autowired(required = false) UsersExternalService usersExternalService,
+            @Autowired(required = false) PlatformTransactionManager transactionManager
     ) {
         this.recordDocumentRepository = recordDocumentRepository;
         this.documentVersionRepository = documentVersionRepository;
@@ -112,10 +148,26 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         this.auditTrailExternalService = auditTrailExternalService;
         this.signatureEngineExternalService = signatureEngineExternalService;
         this.usersExternalService = usersExternalService;
+        if (transactionManager != null) {
+            TransactionTemplate template = new TransactionTemplate(transactionManager);
+            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+            template.setReadOnly(true);
+            this.readOnlyTransactionTemplate = template;
+        } else {
+            this.readOnlyTransactionTemplate = null;
+        }
+    }
+
+    private <T> T executeReadOnly(Supplier<T> readAction) {
+        if (readOnlyTransactionTemplate != null) {
+            return readOnlyTransactionTemplate.execute(status -> readAction.get());
+        }
+        return readAction.get();
     }
 
     /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true)
     public List<RecordDocument> handle(GetAllRecordDocumentsQuery query) {
         if (query.departmentId() != null) {
             documentAccessGuard.enforceDepartmentAccess(
@@ -177,41 +229,48 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
     /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(GetRecordDocumentByIdQuery query) {
-        return recordDocumentRepository.findById(query.documentId())
-                .map(doc -> {
-                    documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), false);
-                    auditTrailExternalService.enqueueDocumentEvent(
-                            iamExternalService.fetchAuthenticatedAccountId().orElse(null),
-                            iamExternalService.getClientIpAddress(),
-                            "DOC_VIEWED",
-                            "Inspected RecordDocument metadata: " + doc.getDocumentCode(),
-                            doc.getDocumentId().toString(),
-                            doc.getLatestVersion().map(DocumentVersion::getHashSha256).orElse(null)
-                    );
-                    return doc;
-                });
+        Optional<RecordDocument> found = executeReadOnly(() ->
+                recordDocumentRepository.findById(query.documentId())
+                        .map(doc -> {
+                            documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), false);
+                            return doc;
+                        })
+        );
+        found.ifPresent(doc -> auditTrailExternalService.enqueueDocumentEvent(
+                iamExternalService.fetchAuthenticatedAccountId().orElse(null),
+                iamExternalService.getClientIpAddress(),
+                "DOC_VIEWED",
+                "Inspected RecordDocument metadata: " + doc.getDocumentCode(),
+                doc.getDocumentId().toString(),
+                doc.getLatestVersion().map(DocumentVersion::getHashSha256).orElse(null)
+        ));
+        return found;
     }
 
     /** {@inheritDoc} */
     @Override
     public Optional<RecordDocument> handle(GetRecordDocumentByCodeQuery query) {
-        return recordDocumentRepository.findByDocumentCode(query.documentCode())
-                .map(doc -> {
-                    documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), false);
-                    auditTrailExternalService.enqueueDocumentEvent(
-                            iamExternalService.fetchAuthenticatedAccountId().orElse(null),
-                            iamExternalService.getClientIpAddress(),
-                            "DOC_VIEWED",
-                            "Inspected RecordDocument by code: " + doc.getDocumentCode(),
-                            doc.getDocumentId().toString(),
-                            doc.getLatestVersion().map(DocumentVersion::getHashSha256).orElse(null)
-                    );
-                    return doc;
-                });
+        Optional<RecordDocument> found = executeReadOnly(() ->
+                recordDocumentRepository.findByDocumentCode(query.documentCode())
+                        .map(doc -> {
+                            documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), false);
+                            return doc;
+                        })
+        );
+        found.ifPresent(doc -> auditTrailExternalService.enqueueDocumentEvent(
+                iamExternalService.fetchAuthenticatedAccountId().orElse(null),
+                iamExternalService.getClientIpAddress(),
+                "DOC_VIEWED",
+                "Inspected RecordDocument by code: " + doc.getDocumentCode(),
+                doc.getDocumentId().toString(),
+                doc.getLatestVersion().map(DocumentVersion::getHashSha256).orElse(null)
+        ));
+        return found;
     }
 
     /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true)
     public List<DocumentVersion> handle(GetDocumentVersionsByDocumentIdQuery query) {
         RecordDocument doc = recordDocumentRepository.findById(query.documentId())
                 .orElseThrow(() -> ResourceNotFoundException.forEntity(
@@ -225,12 +284,14 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
 
     /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true)
     public Optional<DocumentVersion> handle(GetDocumentVersionByIdQuery query) {
         return documentVersionRepository.findById(query.versionId());
     }
 
     /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true)
     public List<RecordRelationship> handle(GetRecordRelationshipsByDocumentIdQuery query) {
         RecordDocument doc = recordDocumentRepository.findById(query.documentId())
                 .orElseThrow(() -> ResourceNotFoundException.forEntity(
@@ -245,26 +306,47 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
         );
     }
 
+    private record AuthorizedDownloadTarget(
+            RecordDocument document,
+            DocumentVersion version,
+            String fileName,
+            String mimeType
+    ) {
+    }
+
     /** {@inheritDoc} */
     @Override
     public DocumentBinaryPayload downloadVersionContent(UUID documentId, UUID versionId) {
-        RecordDocument doc = recordDocumentRepository.findById(documentId)
-                .orElseThrow(() -> ResourceNotFoundException.forEntity(
-                        "RecordDocument",
-                        documentId,
-                        "el documento institucional"
-                ));
+        AuthorizedDownloadTarget target = executeReadOnly(() -> {
+            RecordDocument doc = recordDocumentRepository.findById(documentId)
+                    .orElseThrow(() -> ResourceNotFoundException.forEntity(
+                            "RecordDocument",
+                            documentId,
+                            "el documento institucional"
+                    ));
 
-        DocumentVersion version = doc.getVersions().stream()
-                .filter(v -> v.getVersionId().equals(versionId))
-                .findFirst()
-                .orElseThrow(() -> ResourceNotFoundException.forEntity(
-                        "DocumentVersion",
-                        versionId,
-                        "la versión del documento especificada"
-                ));
+            DocumentVersion version = doc.getVersions().stream()
+                    .filter(v -> v.getVersionId().equals(versionId))
+                    .findFirst()
+                    .orElseThrow(() -> ResourceNotFoundException.forEntity(
+                            "DocumentVersion",
+                            versionId,
+                            "la versión del documento especificada"
+                    ));
 
-        documentAccessGuard.enforceDocumentAccess(doc, version, true);
+            documentAccessGuard.enforceDocumentAccess(doc, version, true);
+
+            String fileName = version.getOriginalFileName() != null
+                    ? version.getOriginalFileName()
+                    : doc.getDocumentMetadata().getOriginalFileName();
+            String mimeType = version.getMimeType() != null
+                    ? version.getMimeType()
+                    : doc.getDocumentMetadata().getMimeType();
+            return new AuthorizedDownloadTarget(doc, version, fileName, mimeType);
+        });
+
+        RecordDocument doc = target.document();
+        DocumentVersion version = target.version();
 
         byte[] content = documentStoragePort.retrieveObjectContent(
                 version.getStorageBucket(),
@@ -306,46 +388,48 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
                 actualSha256
         );
 
-        String fileName = version.getOriginalFileName() != null
-                ? version.getOriginalFileName()
-                : doc.getDocumentMetadata().getOriginalFileName();
-        String mimeType = version.getMimeType() != null
-                ? version.getMimeType()
-                : doc.getDocumentMetadata().getMimeType();
-
         return new DocumentBinaryPayload(
                 doc.getDocumentId(),
                 doc.getDocumentCode(),
                 version.getVersionId(),
                 version.getVersionNumber(),
-                fileName,
-                mimeType,
+                target.fileName(),
+                target.mimeType(),
                 actualSha256,
                 true,
                 content
         );
     }
 
+    private record AuthorizedVerificationTarget(RecordDocument document, DocumentVersion version) {
+    }
+
     /** {@inheritDoc} */
     @Override
     public StorageIntegrityReport verifyVersionStorageIntegrity(VerifyDocumentVersionIntegrityQuery query) {
-        RecordDocument doc = recordDocumentRepository.findById(query.documentId())
-                .orElseThrow(() -> ResourceNotFoundException.forEntity(
-                        "RecordDocument",
-                        query.documentId(),
-                        "el documento institucional"
-                ));
+        AuthorizedVerificationTarget target = executeReadOnly(() -> {
+            RecordDocument doc = recordDocumentRepository.findById(query.documentId())
+                    .orElseThrow(() -> ResourceNotFoundException.forEntity(
+                            "RecordDocument",
+                            query.documentId(),
+                            "el documento institucional"
+                    ));
 
-        DocumentVersion version = doc.getVersions().stream()
-                .filter(v -> v.getVersionId().equals(query.versionId()))
-                .findFirst()
-                .orElseThrow(() -> ResourceNotFoundException.forEntity(
-                        "DocumentVersion",
-                        query.versionId(),
-                        "la versión del documento especificada"
-                ));
+            DocumentVersion version = doc.getVersions().stream()
+                    .filter(v -> v.getVersionId().equals(query.versionId()))
+                    .findFirst()
+                    .orElseThrow(() -> ResourceNotFoundException.forEntity(
+                            "DocumentVersion",
+                            query.versionId(),
+                            "la versión del documento especificada"
+                    ));
 
-        documentAccessGuard.enforceDocumentAccess(doc, version, false);
+            documentAccessGuard.enforceDocumentAccess(doc, version, false);
+            return new AuthorizedVerificationTarget(doc, version);
+        });
+
+        RecordDocument doc = target.document();
+        DocumentVersion version = target.version();
 
         StorageIntegrityReport report = documentStoragePort.verifyObjectIntegrity(version);
         if (!report.checksumMatch() || !report.objectPresentInStorage()) {
@@ -369,39 +453,49 @@ public class RecordDocumentQueryServiceImpl implements RecordDocumentQueryServic
 
     /** {@inheritDoc} */
     @Override
+    @Transactional(readOnly = true)
     public long countDocumentsByExpedientId(UUID expedientId) {
         return recordDocumentRepository.countByExpedient_ExpedientId(expedientId);
+    }
+
+    private record AuditTrailResourceScope(Set<UUID> versionIds, Set<String> resourceIds) {
     }
 
     /** {@inheritDoc} */
     @Override
     public List<DocumentTraceabilityEvent> getDocumentAuditTrail(UUID documentId, int limit) {
-        RecordDocument doc = recordDocumentRepository.findById(documentId)
-                .orElseThrow(() -> ResourceNotFoundException.forEntity(
-                        "RecordDocument",
-                        documentId,
-                        "el documento institucional"
-                ));
-        documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), true);
+        AuditTrailResourceScope scope = executeReadOnly(() -> {
+            RecordDocument doc = recordDocumentRepository.findById(documentId)
+                    .orElseThrow(() -> ResourceNotFoundException.forEntity(
+                            "RecordDocument",
+                            documentId,
+                            "el documento institucional"
+                    ));
+            documentAccessGuard.enforceDocumentAccess(doc, doc.getLatestVersion().orElse(null), true);
 
-        Set<UUID> versionIds = new LinkedHashSet<>();
-        if (doc.getVersions() != null) {
-            doc.getVersions().forEach(v -> {
-                if (v.getVersionId() != null) {
-                    versionIds.add(v.getVersionId());
-                }
-            });
-        }
-        documentVersionRepository.findAllByParentDocument_DocumentIdOrderByVersionNumberAsc(doc.getDocumentId())
-                .forEach(v -> {
+            Set<UUID> versionIds = new LinkedHashSet<>();
+            if (doc.getVersions() != null) {
+                doc.getVersions().forEach(v -> {
                     if (v.getVersionId() != null) {
                         versionIds.add(v.getVersionId());
                     }
                 });
+            }
+            documentVersionRepository.findAllByParentDocument_DocumentIdOrderByVersionNumberAsc(doc.getDocumentId())
+                    .forEach(v -> {
+                        if (v.getVersionId() != null) {
+                            versionIds.add(v.getVersionId());
+                        }
+                    });
 
-        Set<String> resourceIds = new LinkedHashSet<>();
-        resourceIds.add(doc.getDocumentId().toString());
-        versionIds.forEach(vid -> resourceIds.add(vid.toString()));
+            Set<String> resourceIds = new LinkedHashSet<>();
+            resourceIds.add(doc.getDocumentId().toString());
+            versionIds.forEach(vid -> resourceIds.add(vid.toString()));
+            return new AuditTrailResourceScope(versionIds, resourceIds);
+        });
+
+        Set<UUID> versionIds = scope.versionIds();
+        Set<String> resourceIds = scope.resourceIds();
 
         if (signatureEngineExternalService != null && !versionIds.isEmpty()) {
             List<UUID> slotIds = signatureEngineExternalService.findSlotIdsByVersionIds(versionIds);

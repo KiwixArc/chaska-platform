@@ -8,35 +8,46 @@ import org.com.platform.chaska.audittrail.application.internal.outboundservices.
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
 import org.com.platform.chaska.audittrail.domain.model.commands.AuditEventCommand;
 import org.com.platform.chaska.audittrail.domain.model.entities.AuditEventType;
+import org.com.platform.chaska.audittrail.domain.model.entities.AuditOutboxEvent;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditEventMessage;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.repositories.AuditEventTypeRepository;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
 import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
+import org.com.platform.chaska.audittrail.infrastructure.persistence.jpa.repositories.JpaAuditOutboxEventRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * High-throughput, non-blocking in-memory audit queue worker.
- * Consumes events sequentially on a single dedicated background thread,
- * guaranteeing zero race conditions and an unbroken cryptographic HMAC hash chain.
+ * High-throughput cryptographic audit queue worker supporting durable Transactional Outbox
+ * staging ({@code audit_outbox_events}) for crash/SIGKILL resilience and an ablation fallback
+ * to a volatile in-memory {@link LinkedBlockingQueue}.
+ * <p>
+ * Consumes events sequentially under {@link RowSignatureEngine#AUDIT_CHAIN_LOCK}, guaranteeing
+ * zero race conditions and an unbroken HMAC-SHA256 v3 hash chain in {@code immutable_audit_logs}.
  */
 @Slf4j
 @Component
@@ -47,16 +58,24 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
 
     private final BlockingQueue<AuditEventMessage> queue = new LinkedBlockingQueue<>(QUEUE_CAPACITY);
     private final Map<String, AuditEventType> eventTypeCache = new ConcurrentHashMap<>();
+    private final AtomicBoolean outboxDirty = new AtomicBoolean(false);
 
     private final ImmutableAuditLogRepository immutableAuditLogRepository;
     private final AuditEventTypeRepository auditEventTypeRepository;
+    private final JpaAuditOutboxEventRepository auditOutboxEventRepository;
+    private final TransactionTemplate requiredTransactionTemplate;
     private final TransactionTemplate requiresNewTransactionTemplate;
+    private final TransactionTemplate readOnlyTransactionTemplate;
+    private final TransactionTemplate readOnlyRequiresNewTransactionTemplate;
 
     @Value("${security.audit.hmac-secret:ChaskaZeroTrustHmacSecretKey2026!}")
-    private String auditHmacSecret;
+    private String auditHmacSecret = "ChaskaZeroTrustHmacSecretKey2026!";
 
     @Value("${security.audit.anchor-interval:100}")
     private int anchorInterval = 100;
+
+    @Value("${security.audit.outbox-enabled:true}")
+    private boolean outboxEnabled = true;
 
     @Autowired(required = false)
     private Environment environment;
@@ -74,39 +93,100 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
             ImmutableAuditLogRepository immutableAuditLogRepository,
             AuditEventTypeRepository auditEventTypeRepository
     ) {
-        this(immutableAuditLogRepository, auditEventTypeRepository, null);
+        this(immutableAuditLogRepository, auditEventTypeRepository, null, null);
+    }
+
+    public JvmAuditQueueWorker(
+            ImmutableAuditLogRepository immutableAuditLogRepository,
+            AuditEventTypeRepository auditEventTypeRepository,
+            PlatformTransactionManager transactionManager
+    ) {
+        this(immutableAuditLogRepository, auditEventTypeRepository, transactionManager, null);
     }
 
     @Autowired
     public JvmAuditQueueWorker(
             ImmutableAuditLogRepository immutableAuditLogRepository,
             AuditEventTypeRepository auditEventTypeRepository,
-            PlatformTransactionManager transactionManager
+            PlatformTransactionManager transactionManager,
+            JpaAuditOutboxEventRepository auditOutboxEventRepository
     ) {
         this.immutableAuditLogRepository = immutableAuditLogRepository;
         this.auditEventTypeRepository = auditEventTypeRepository;
+        this.auditOutboxEventRepository = auditOutboxEventRepository;
         if (transactionManager != null) {
-            TransactionTemplate template = new TransactionTemplate(transactionManager);
-            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-            this.requiresNewTransactionTemplate = template;
+            TransactionTemplate required = new TransactionTemplate(transactionManager);
+            required.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+            this.requiredTransactionTemplate = required;
+
+            TransactionTemplate requiresNew = new TransactionTemplate(transactionManager);
+            requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.requiresNewTransactionTemplate = requiresNew;
+
+            TransactionTemplate readOnly = new TransactionTemplate(transactionManager);
+            readOnly.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+            readOnly.setReadOnly(true);
+            this.readOnlyTransactionTemplate = readOnly;
+
+            TransactionTemplate readOnlyRequiresNew = new TransactionTemplate(transactionManager);
+            readOnlyRequiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            readOnlyRequiresNew.setReadOnly(true);
+            this.readOnlyRequiresNewTransactionTemplate = readOnlyRequiresNew;
         } else {
+            this.requiredTransactionTemplate = null;
             this.requiresNewTransactionTemplate = null;
+            this.readOnlyTransactionTemplate = null;
+            this.readOnlyRequiresNewTransactionTemplate = null;
         }
+    }
+
+    private boolean isOutboxActive() {
+        return outboxEnabled && auditOutboxEventRepository != null;
     }
 
     @PostConstruct
     public void start() {
         RowSignatureEngine.validateHmacSecretForEnvironment(environment, auditHmacSecret, "JvmAuditQueueWorker");
+        this.running = true;
+        if (isOutboxActive()) {
+            int recovered = drainOutbox();
+            if (recovered > 0) {
+                log.info("[JvmAuditQueueWorker] Synchronously recovered {} pending outbox audit event(s) into immutable_audit_logs on startup.", recovered);
+            }
+        }
         this.workerThread = new Thread(this::consumeLoop, "chaska-audit-queue-worker");
         this.workerThread.setDaemon(true);
         this.workerThread.start();
-        log.info("[JvmAuditQueueWorker] Asynchronous cryptographic audit queue worker started.");
+        log.info("[JvmAuditQueueWorker] Asynchronous cryptographic audit queue worker started (outboxEnabled={}, anchorInterval={}).",
+                isOutboxActive(), anchorInterval);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void onApplicationReady() {
+        if (isOutboxActive()) {
+            int recovered = drainOutbox();
+            if (recovered > 0) {
+                log.info("[JvmAuditQueueWorker] Recovered {} bootstrap outbox audit event(s) on ApplicationReadyEvent.", recovered);
+            }
+        }
     }
 
     @Override
     public void enqueue(AuditEventMessage message) {
         if (message == null) {
             return;
+        }
+        if (isOutboxActive()) {
+            try {
+                boolean deferredSignal = persistToOutbox(message);
+                if (!deferredSignal) {
+                    signalOutboxDirty();
+                }
+                return;
+            } catch (Exception ex) {
+                log.error("[JvmAuditQueueWorker] Failed to persist event '{}' to audit_outbox_events; falling back to in-memory queue: {}",
+                        message.eventTypeCode(), ex.getMessage(), ex);
+            }
         }
         boolean offered = queue.offer(message);
         if (!offered) {
@@ -118,7 +198,7 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
     }
 
     @Override
-    public synchronized void recordSynchronous(AuditEventMessage message) {
+    public void recordSynchronous(AuditEventMessage message) {
         if (message == null) {
             return;
         }
@@ -129,16 +209,82 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
     }
 
     @Override
-    public synchronized void flush() {
-        AuditEventMessage msg;
-        while ((msg = queue.poll()) != null) {
-            processMessage(msg);
+    public void flush() {
+        synchronized (RowSignatureEngine.AUDIT_CHAIN_LOCK) {
+            if (isOutboxActive()) {
+                drainOutbox();
+            }
+            AuditEventMessage msg;
+            while ((msg = queue.poll()) != null) {
+                processMessage(msg);
+            }
         }
+    }
+
+    /**
+     * Synchronously drains all pending rows from {@code audit_outbox_events} in strict
+     * {@code outbox_id ASC} order under {@link RowSignatureEngine#AUDIT_CHAIN_LOCK}, sealing
+     * each entry into {@code immutable_audit_logs} and deleting its outbox row within the same
+     * {@code REQUIRES_NEW} transaction.
+     *
+     * @return total number of outbox rows sealed and removed
+     */
+    public int drainOutbox() {
+        if (!isOutboxActive()) {
+            return 0;
+        }
+        int totalDrained = 0;
+        synchronized (RowSignatureEngine.AUDIT_CHAIN_LOCK) {
+            Long previousFirstOutboxId = null;
+            while (true) {
+                List<AuditOutboxEvent> batch = fetchNextOutboxBatch();
+                if (batch == null || batch.isEmpty()) {
+                    break;
+                }
+                Long currentFirstOutboxId = batch.get(0).getOutboxId();
+                if (currentFirstOutboxId != null && currentFirstOutboxId.equals(previousFirstOutboxId)) {
+                    log.error("[JvmAuditQueueWorker] Aborting outbox drain loop because head outboxId={} did not advance after previous batch.",
+                            currentFirstOutboxId);
+                    break;
+                }
+                previousFirstOutboxId = currentFirstOutboxId;
+
+                int batchDrained = 0;
+                for (AuditOutboxEvent entry : batch) {
+                    if (sealAndDeleteOutboxEntry(entry)) {
+                        totalDrained++;
+                        batchDrained++;
+                    }
+                }
+                if (batchDrained == 0) {
+                    log.error("[JvmAuditQueueWorker] Aborting outbox drain batch because 0 of {} rows succeeded.", batch.size());
+                    break;
+                }
+            }
+        }
+        return totalDrained;
+    }
+
+    private List<AuditOutboxEvent> fetchNextOutboxBatch() {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            // Must read only committed rows (matching sealAndDeleteOutboxEntry's REQUIRES_NEW view)
+            // so uncommitted outbox rows from an active outer transaction are never re-read in a loop.
+            if (readOnlyRequiresNewTransactionTemplate != null) {
+                return readOnlyRequiresNewTransactionTemplate.execute(
+                        status -> auditOutboxEventRepository.findTop100ByOrderByOutboxIdAsc()
+                );
+            }
+        } else if (readOnlyTransactionTemplate != null) {
+            return readOnlyTransactionTemplate.execute(
+                    status -> auditOutboxEventRepository.findTop100ByOrderByOutboxIdAsc()
+            );
+        }
+        return auditOutboxEventRepository.findTop100ByOrderByOutboxIdAsc();
     }
 
     @PreDestroy
     public void stop() {
-        log.info("[JvmAuditQueueWorker] Initiating graceful shutdown. Draining remaining {} audit events...", queue.size());
+        log.info("[JvmAuditQueueWorker] Initiating graceful shutdown. Draining remaining queued/outbox audit events (ramQueueSize={})...", queue.size());
         this.running = false;
         if (this.workerThread != null) {
             LockSupport.unpark(this.workerThread);
@@ -156,21 +302,109 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
     private void consumeLoop() {
         while (running) {
             try {
-                if (queue.isEmpty()) {
+                boolean processedAny = false;
+                if (isOutboxActive() && outboxDirty.getAndSet(false)) {
+                    processedAny = drainOutbox() > 0;
+                }
+                if (!queue.isEmpty()) {
+                    synchronized (RowSignatureEngine.AUDIT_CHAIN_LOCK) {
+                        AuditEventMessage message;
+                        while ((message = queue.poll()) != null) {
+                            processMessage(message);
+                            processedAny = true;
+                        }
+                    }
+                }
+                if (!processedAny) {
                     LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
                     if (!running || Thread.currentThread().isInterrupted()) {
                         break;
                     }
                 }
-                synchronized (this) {
-                    AuditEventMessage message;
-                    while ((message = queue.poll()) != null) {
-                        processMessage(message);
-                    }
-                }
             } catch (Exception ex) {
                 log.error("[JvmAuditQueueWorker] Error processing queued audit event: {}", ex.getMessage(), ex);
             }
+        }
+    }
+
+    /**
+     * Persists an audit event into {@code audit_outbox_events} using a deadlock-free
+     * Transactional Outbox strategy so no HTTP thread ever holds 2 HikariCP connections:
+     * <ul>
+     *   <li>No active transaction: opens a single short {@code PROPAGATION_REQUIRED} transaction,
+     *       commits durably to InnoDB, and releases the connection immediately.</li>
+     *   <li>Active read-write transaction: participates via {@code PROPAGATION_REQUIRED}
+     *       (reusing the caller's exact JDBC connection) and wakes the worker in
+     *       {@link TransactionSynchronization#afterCommit()}.</li>
+     *   <li>Active read-only transaction (fallback only): uses {@code PROPAGATION_REQUIRES_NEW}
+     *       and emits a warning so read-only callers can move audit emission outside the tx.</li>
+     * </ul>
+     *
+     * @return {@code true} if worker wakeup was deferred to {@code afterCommit}, {@code false} otherwise
+     */
+    private boolean persistToOutbox(AuditEventMessage message) {
+        AuditOutboxEvent outboxEvent = AuditOutboxEvent.fromMessage(message);
+        if (requiredTransactionTemplate == null) {
+            auditOutboxEventRepository.save(outboxEvent);
+            return false;
+        }
+
+        boolean txActive = TransactionSynchronizationManager.isActualTransactionActive();
+        boolean txReadOnly = txActive && TransactionSynchronizationManager.isCurrentTransactionReadOnly();
+
+        if (!txActive) {
+            requiredTransactionTemplate.executeWithoutResult(status -> auditOutboxEventRepository.save(outboxEvent));
+            return false;
+        }
+
+        if (!txReadOnly) {
+            requiredTransactionTemplate.executeWithoutResult(status -> auditOutboxEventRepository.save(outboxEvent));
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        signalOutboxDirty();
+                    }
+                });
+                return true;
+            }
+            return false;
+        }
+
+        log.warn("[JvmAuditQueueWorker] enqueue('{}') invoked inside an active read-only transaction; using REQUIRES_NEW fallback. Move audit emission outside @Transactional(readOnly = true) to prevent 2-connection pool contention.",
+                message.eventTypeCode());
+        requiresNewTransactionTemplate.executeWithoutResult(status -> auditOutboxEventRepository.save(outboxEvent));
+        return false;
+    }
+
+    private void signalOutboxDirty() {
+        outboxDirty.set(true);
+        LockSupport.unpark(this.workerThread);
+    }
+
+    private boolean sealAndDeleteOutboxEntry(AuditOutboxEvent entry) {
+        try {
+            if (requiredTransactionTemplate != null && !TransactionSynchronizationManager.isActualTransactionActive()) {
+                requiredTransactionTemplate.executeWithoutResult(status -> sealAndDeleteInCurrentTransaction(entry));
+            } else if (requiresNewTransactionTemplate != null) {
+                requiresNewTransactionTemplate.executeWithoutResult(status -> sealAndDeleteInCurrentTransaction(entry));
+            } else {
+                sealAndDeleteInCurrentTransaction(entry);
+            }
+            return true;
+        } catch (Exception ex) {
+            log.error("[JvmAuditQueueWorker] Failed to seal and delete outbox event id={}: {}",
+                    entry.getOutboxId(), ex.getMessage(), ex);
+            return false;
+        }
+    }
+
+    private void sealAndDeleteInCurrentTransaction(AuditOutboxEvent entry) {
+        persistMessage(entry.toMessage());
+        if (entry.getOutboxId() != null) {
+            auditOutboxEventRepository.deleteById(entry.getOutboxId());
+        } else {
+            auditOutboxEventRepository.delete(entry);
         }
     }
 
@@ -243,11 +477,10 @@ public class JvmAuditQueueWorker implements AuditQueueProducer {
     }
 
     private void publishPeriodicAnchorIfDue(ImmutableAuditLog saved) {
-        if (auditAnchorStoragePort == null || saved == null || saved.getLogId() == null) {
+        if (anchorInterval <= 0 || auditAnchorStoragePort == null || saved == null || saved.getLogId() == null) {
             return;
         }
-        int effectiveInterval = anchorInterval > 0 ? anchorInterval : 100;
-        if (saved.getLogId() % effectiveInterval != 0) {
+        if (saved.getLogId() % anchorInterval != 0) {
             return;
         }
         try {
