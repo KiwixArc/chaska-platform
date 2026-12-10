@@ -212,21 +212,21 @@ public class DocumentVerificationController {
 
         /**
          * Prepares an incremental PDF {@code /Sig} dictionary
-         * ({@code /SubFilter /adbe.pkcs7.detached})
+         * ({@code /SubFilter /ETSI.CAdES.detached} in fail-closed mode)
          * with the institutional visual stamp and returns the exact SHA-256 digest of
-         * the
-         * {@code /ByteRange} stream to be signed locally by {@code KILLAgent}.
+         * the CAdES {@code signedAttrs} (or legacy {@code /ByteRange} when explicitly allowed)
+         * to be signed locally by {@code KILLAgent}.
          *
          * @param versionId UUID of the target {@code DocumentVersion}
-         * @param resource  optional payload specifying {@code slotId} to target a
-         *                  specific slot
+         * @param resource  payload specifying optional {@code slotId} and mandatory DNIe {@code signerCertificatePem}
          * @return {@code 200 OK} with {@link PreparedDigitalSignatureResource}
          */
         @PreAuthorize("hasAnyAuthority('documents:create', 'documents:review', 'documents:sign', 'security:manage')")
         @PostMapping(value = "/signatures/prepare", produces = MediaType.APPLICATION_JSON_VALUE)
-        @Operation(summary = "Prepare PAdES incremental /ByteRange digest for hardware signing", description = "Renders the institutional visual stamp and prepares an incremental PDF /Sig dictionary (/SubFilter /adbe.pkcs7.detached), returning the exact SHA-256 digest of the /ByteRange stream to be signed by KILLAgent.")
+        @Operation(summary = "Prepare PAdES-BASELINE-LT incremental digest for hardware signing", description = "Renders the institutional visual stamp and prepares an incremental PDF /Sig dictionary (/SubFilter /ETSI.CAdES.detached with RFC 5035 signingCertificateV2), returning the exact SHA-256 digest to be signed by KILLAgent. Rejects requests lacking a valid non-repudiation (FIR) X.509 certificate when fail-closed CAdES mode is enabled.")
         @ApiResponses(value = {
                         @ApiResponse(responseCode = "200", description = "PAdES incremental /ByteRange prepared successfully", content = @Content(schema = @Schema(implementation = PreparedDigitalSignatureResource.class))),
+                        @ApiResponse(responseCode = "400", description = "Missing or invalid non-repudiation (FIR) X.509 signerCertificatePem under fail-closed CAdES policy", content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),
                         @ApiResponse(responseCode = "401", description = "Missing or invalid Bearer JWT token", content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),
                         @ApiResponse(responseCode = "403", description = "Caller lacks signing permission or is not eligible for the slot", content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),
                         @ApiResponse(responseCode = "404", description = "DocumentVersion or requested SignatureSlot not found", content = @Content(schema = @Schema(implementation = ErrorResponseResource.class))),

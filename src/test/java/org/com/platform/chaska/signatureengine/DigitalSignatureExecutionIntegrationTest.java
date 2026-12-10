@@ -12,6 +12,8 @@ import org.apache.pdfbox.pdmodel.interactive.digitalsignature.PDSignature;
 import org.bouncycastle.asn1.ASN1InputStream;
 import org.bouncycastle.asn1.cms.ContentInfo;
 import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.KeyUsage;
 import org.bouncycastle.cert.X509CertificateHolder;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
@@ -168,14 +170,16 @@ class DigitalSignatureExecutionIntegrationTest {
                         .content(badSignatureBody))
                 .andExpect(status().isForbidden());
 
-        // 3. Prepare incremental PAdES /ByteRange digest via /signatures/prepare, sign with NONEwithRSA DigestInfo, and submit
+        // 3. Prepare incremental PAdES-BASELINE-LT (ETSI.CAdES.detached) digest via /signatures/prepare, sign with NONEwithRSA DigestInfo, and submit
         MvcResult prepareRes = mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
                         .header("Authorization", "Bearer " + hrManagerJwt)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{}"))
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "signerCertificatePem", carlosCert.pem()
+                        ))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.documentVersionId").value(versionId))
-                .andExpect(jsonPath("$.subFilter").value("adbe.pkcs7.detached"))
+                .andExpect(jsonPath("$.subFilter").value("ETSI.CAdES.detached"))
                 .andExpect(jsonPath("$.preparedDocumentHash").isNotEmpty())
                 .andReturn();
         String preparedDigest = objectMapper.readTree(prepareRes.getResponse().getContentAsString())
@@ -230,7 +234,7 @@ class DigitalSignatureExecutionIntegrationTest {
             assertThat(loadedStamped.getNumberOfPages()).isEqualTo(1);
             assertThat(loadedStamped.getSignatureDictionaries()).hasSize(1);
             PDSignature embeddedSig = loadedStamped.getSignatureDictionaries().get(0);
-            assertThat(embeddedSig.getSubFilter()).isEqualTo(PDSignature.SUBFILTER_ADBE_PKCS7_DETACHED.getName());
+            assertThat(embeddedSig.getSubFilter()).isEqualTo(PDSignature.SUBFILTER_ETSI_CADES_DETACHED.getName());
             byte[] cmsContents = embeddedSig.getContents(stampedPdfBytes);
             byte[] signedRange = embeddedSig.getSignedContent(stampedPdfBytes);
             try (ASN1InputStream asn1In = new ASN1InputStream(cmsContents)) {
@@ -483,6 +487,73 @@ class DigitalSignatureExecutionIntegrationTest {
                 .andExpect(jsonPath("$.currentUserCanSign").value(false));
     }
 
+    @Test
+    @DisplayName("Should fail-closed on /signatures/prepare when signerCertificatePem is missing or lacks nonRepudiation KeyUsage without falling back to adbe.pkcs7.detached")
+    void shouldRejectPrepareSignatureFailClosedWithoutValidNonRepudiationCertificate() throws Exception {
+        Account carlosAccount = accountRepository.findByDocumentNumber(IamTestUserSeeder.DEFAULT_TEST_DNI).orElseThrow();
+        User carlosUser = userQueryService.handle(new GetUserByAccountIdQuery(carlosAccount.getAccountId())).orElseThrow();
+        String hrManagerJwt = issueJwtForAccount(carlosAccount, carlosUser);
+
+        Account luisAccount = accountRepository.findByUsername("luis.paredes").orElseThrow();
+        User luisUser = userQueryService.handle(new GetUserByAccountIdQuery(luisAccount.getAccountId())).orElseThrow();
+        String assistantJwt = issueJwtForAccount(luisAccount, luisUser);
+
+        String hrExpedientId = fetchFirstExpedientId(assistantJwt);
+        byte[] pdfBytes = createPdfWithText("Resolucion fail-closed CAdES [[SIG:APPROVER:" + IamTestUserSeeder.DEFAULT_TEST_DNI + "]]");
+
+        MvcResult uploadResult = mockMvc.perform(multipart("/api/v1/documents")
+                        .file(new MockMultipartFile("file", "cades-fail-closed.pdf", MediaType.APPLICATION_PDF_VALUE, pdfBytes))
+                        .param("expedientId", hrExpedientId)
+                        .param("title", "Resolucion Politica Fail-Closed CAdES")
+                        .param("confidentiality", "INTERNAL")
+                        .header("Authorization", "Bearer " + assistantJwt))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String versionId = objectMapper.readTree(uploadResult.getResponse().getContentAsString())
+                .get("latestVersionId").asText();
+
+        // 1. Missing signerCertificatePem ({}) -> HTTP 400 Bad Request (never falls back to adbe.pkcs7.detached)
+        mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.userMessage").isNotEmpty());
+
+        // 2. Blank signerCertificatePem -> HTTP 400 Bad Request
+        mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"signerCertificatePem\":\"   \"}"))
+                .andExpect(status().isBadRequest());
+
+        // 3. Certificate without KeyUsage extension -> HTTP 400 Bad Request
+        GeneratedCertBundle noKeyUsageCert = generateTestX509Certificate("Carlos Mendoza", IamTestUserSeeder.DEFAULT_TEST_DNI, null);
+        mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("signerCertificatePem", noKeyUsageCert.pem()))))
+                .andExpect(status().isBadRequest());
+
+        // 4. AUTH-only certificate (digitalSignature without nonRepudiation) -> HTTP 400 Bad Request
+        GeneratedCertBundle authOnlyCert = generateTestX509Certificate("Carlos Mendoza", IamTestUserSeeder.DEFAULT_TEST_DNI, KeyUsage.digitalSignature);
+        mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("signerCertificatePem", authOnlyCert.pem()))))
+                .andExpect(status().isBadRequest());
+
+        // 5. Valid FIR nonRepudiation certificate -> HTTP 200 OK with ETSI.CAdES.detached
+        GeneratedCertBundle validFirCert = generateTestX509Certificate("Carlos Mendoza", IamTestUserSeeder.DEFAULT_TEST_DNI);
+        mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
+                        .header("Authorization", "Bearer " + hrManagerJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("signerCertificatePem", validFirCert.pem()))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.subFilter").value("ETSI.CAdES.detached"))
+                .andExpect(jsonPath("$.preparedDocumentHash").isNotEmpty());
+    }
+
     private String fetchFirstExpedientId(String jwt) throws Exception {
         MvcResult expResult = mockMvc.perform(get("/api/v1/expedients")
                         .header("Authorization", "Bearer " + jwt))
@@ -530,6 +601,10 @@ class DigitalSignatureExecutionIntegrationTest {
     }
 
     private GeneratedCertBundle generateTestX509Certificate(String commonName, String dni) throws Exception {
+        return generateTestX509Certificate(commonName, dni, KeyUsage.nonRepudiation | KeyUsage.digitalSignature);
+    }
+
+    private GeneratedCertBundle generateTestX509Certificate(String commonName, String dni, Integer keyUsageBits) throws Exception {
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
         kpg.initialize(2048);
         KeyPair keyPair = kpg.generateKeyPair();
@@ -548,6 +623,9 @@ class DigitalSignatureExecutionIntegrationTest {
                 dn,
                 keyPair.getPublic()
         );
+        if (keyUsageBits != null) {
+            certBuilder.addExtension(Extension.keyUsage, true, new KeyUsage(keyUsageBits));
+        }
         ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(keyPair.getPrivate());
         X509Certificate cert = new JcaX509CertificateConverter().getCertificate(certBuilder.build(signer));
 

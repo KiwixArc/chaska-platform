@@ -7,6 +7,13 @@ import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.ContentSigner;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
 import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.iam.domain.model.aggregates.Account;
@@ -33,7 +40,14 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.io.ByteArrayOutputStream;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.cert.X509Certificate;
+import java.util.Base64;
+import java.util.Date;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -144,12 +158,14 @@ class DocumentVerificationIntegrationTest {
                 .andExpect(jsonPath("$.visualForgeryWarnings").isArray())
                 .andExpect(jsonPath("$.visualForgeryWarnings").isEmpty());
 
-        // 2b. Prepare signature must include Ed25519 signingIntent envelope
+        // 2b. Prepare signature must require FIR nonRepudiation certificate and include Ed25519 signingIntent envelope
+        String carlosFirCertPem = generateNonRepudiationCertPem("Carlos Mendoza", IamTestUserSeeder.DEFAULT_TEST_DNI);
         mockMvc.perform(post("/api/v1/document-versions/" + versionId + "/signatures/prepare")
                         .header("Authorization", "Bearer " + hrManagerJwt)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{}"))
+                        .content(objectMapper.writeValueAsString(Map.of("signerCertificatePem", carlosFirCertPem))))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.subFilter").value("ETSI.CAdES.detached"))
                 .andExpect(jsonPath("$.signingIntent.algorithm").value("Ed25519"))
                 .andExpect(jsonPath("$.signingIntent.keyId").value("chasca-backend-intent-v1"))
                 .andExpect(jsonPath("$.signingIntent.payloadBase64Url").isNotEmpty())
@@ -293,5 +309,32 @@ class DocumentVerificationIntegrationTest {
             doc.save(baos);
             return baos.toByteArray();
         }
+    }
+
+    private String generateNonRepudiationCertPem(String commonName, String dni) throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair keyPair = kpg.generateKeyPair();
+
+        long now = System.currentTimeMillis();
+        Date notBefore = new Date(now - 60_000L);
+        Date notAfter = new Date(now + 365L * 24 * 60 * 60 * 1000L);
+        X500Name dn = new X500Name("CN=" + commonName + ", SERIALNUMBER=DNI-" + dni + ", C=PE");
+
+        JcaX509v3CertificateBuilder certBuilder = new JcaX509v3CertificateBuilder(
+                dn,
+                BigInteger.valueOf(now),
+                notBefore,
+                notAfter,
+                dn,
+                keyPair.getPublic()
+        );
+        certBuilder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.nonRepudiation | KeyUsage.digitalSignature));
+        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(keyPair.getPrivate());
+        X509Certificate cert = new JcaX509CertificateConverter().getCertificate(certBuilder.build(signer));
+
+        return "-----BEGIN CERTIFICATE-----\n"
+                + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.UTF_8)).encodeToString(cert.getEncoded())
+                + "\n-----END CERTIFICATE-----";
     }
 }

@@ -9,7 +9,7 @@ public record PrepareDigitalSignatureResource(
         @Schema(description = "Optional target signature slot identifier", example = "550e8400-e29b-41d4-a716-446655440020", nullable = true)
         UUID slotId,
 
-        @Schema(description = "Optional X.509 certificate PEM/Base64 to build ETSI.CAdES.detached signedAttrs with RFC 5035 signingCertificateV2", nullable = true)
+        @Schema(description = "DNIe X.509 non-repudiation (FIR) certificate PEM/Base64 required in fail-closed mode to build PAdES-BASELINE-LT (ETSI.CAdES.detached) signedAttrs with RFC 5035 signingCertificateV2", nullable = true)
         String signerCertificatePem
 ) {
     public PrepareDigitalSignatureResource(UUID slotId) {

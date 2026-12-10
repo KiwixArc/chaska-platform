@@ -1,15 +1,20 @@
 package org.com.platform.chaska.audittrail;
 
 import org.com.platform.chaska.audittrail.domain.model.aggregates.ImmutableAuditLog;
+import org.com.platform.chaska.audittrail.domain.model.entities.AuditOutboxEvent;
 import org.com.platform.chaska.audittrail.domain.model.services.IntegrityVerificationService;
+import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditEventMessage;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditIntegrityReport;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTamperAlert;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.AuditTrustAnchor;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.EventType;
 import org.com.platform.chaska.audittrail.domain.model.valueobjects.ResourceType;
+import org.com.platform.chaska.audittrail.domain.repositories.AuditEventTypeRepository;
 import org.com.platform.chaska.audittrail.domain.repositories.ImmutableAuditLogRepository;
 import org.com.platform.chaska.audittrail.domain.services.AuditQueueProducer;
 import org.com.platform.chaska.audittrail.domain.services.RowSignatureEngine;
+import org.com.platform.chaska.audittrail.infrastructure.persistence.jpa.repositories.JpaAuditOutboxEventRepository;
+import org.com.platform.chaska.audittrail.infrastructure.queue.JvmAuditQueueWorker;
 import org.com.platform.chaska.audittrail.infrastructure.storage.inmemory.InMemoryAuditAnchorStorageAdapter;
 import org.com.platform.chaska.audittrail.infrastructure.storage.inmemory.InMemoryAuditTamperAlertAdapter;
 import org.com.platform.chaska.audittrail.interfaces.acl.audit.AuditTrailContextFacade;
@@ -25,8 +30,13 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.PlatformTransactionManager;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -57,6 +67,15 @@ class AuditTrailChainIntegrityIntegrationTest {
 
     @Autowired
     private AuditQueueProducer auditQueueProducer;
+
+    @Autowired
+    private JpaAuditOutboxEventRepository jpaAuditOutboxEventRepository;
+
+    @Autowired
+    private AuditEventTypeRepository auditEventTypeRepository;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     @Autowired
     private IntegrityVerificationService integrityVerificationService;
@@ -334,5 +353,71 @@ class AuditTrailChainIntegrityIntegrationTest {
                 alert.compromisedLogIds().stream().map(String::valueOf).collect(Collectors.joining(","))
         );
         assertThat(engine.verifySignature(auditHmacSecret, expectedAlertPayload, alert.alertHmacSeal())).isTrue();
+    }
+
+    @Test
+    @DisplayName("M5: Should recover pending audit_outbox_events rows synchronously on restart into immutable_audit_logs with intact v3 HMAC chain")
+    void shouldRecoverPendingOutboxEventsOnStartupWithIntactV3Chain() {
+        auditQueueProducer.flush();
+        long initialLogCount = immutableAuditLogRepository.count();
+
+        UUID actorId = UUID.randomUUID();
+        LocalDateTime baseTs = LocalDateTime.now(ZoneOffset.UTC);
+
+        // Simulate 3 DOC_VIEWED ARCO events durably committed to InnoDB outbox right before SIGKILL
+        for (int i = 1; i <= 3; i++) {
+            jpaAuditOutboxEventRepository.save(AuditOutboxEvent.fromMessage(new AuditEventMessage(
+                    actorId,
+                    "192.168.50." + i,
+                    "DOC_VIEWED",
+                    "Recovered ARCO document view #" + i,
+                    ResourceType.DOCUMENT,
+                    "doc-crash-recovery-" + i,
+                    "sha256-recovery-" + i,
+                    baseTs.plusSeconds(i),
+                    "ROLE_COLLABORATOR",
+                    "SUCCESS",
+                    "corr-recovery-" + i,
+                    "Mozilla/5.0 Chaska",
+                    "OLD-" + i,
+                    "NEW-" + i
+            )));
+        }
+        assertThat(jpaAuditOutboxEventRepository.count()).isEqualTo(3L);
+
+        // Simulate fresh JVM startup running @PostConstruct start()
+        JvmAuditQueueWorker restartedWorker = new JvmAuditQueueWorker(
+                immutableAuditLogRepository,
+                auditEventTypeRepository,
+                transactionManager,
+                jpaAuditOutboxEventRepository
+        );
+        ReflectionTestUtils.setField(restartedWorker, "auditHmacSecret", auditHmacSecret);
+        ReflectionTestUtils.setField(restartedWorker, "outboxEnabled", true);
+        try {
+            restartedWorker.start();
+
+            // 100% of pending outbox events must be drained and deleted synchronously before start() returns
+            assertThat(jpaAuditOutboxEventRepository.count()).isZero();
+            assertThat(immutableAuditLogRepository.count()).isEqualTo(initialLogCount + 3L);
+
+            List<ImmutableAuditLog> recovered = immutableAuditLogRepository.findAll().stream()
+                    .filter(row -> row.getResourceId().startsWith("doc-crash-recovery-"))
+                    .sorted((a, b) -> Long.compare(a.getLogId(), b.getLogId()))
+                    .toList();
+            assertThat(recovered).hasSize(3);
+            assertThat(recovered).extracting(ImmutableAuditLog::getResourceId)
+                    .containsExactly("doc-crash-recovery-1", "doc-crash-recovery-2", "doc-crash-recovery-3");
+            assertThat(recovered.get(0).getCorrelationId()).isEqualTo("corr-recovery-1");
+            assertThat(recovered.get(0).getOldValue()).isEqualTo("OLD-1");
+            assertThat(recovered.get(0).getNewValue()).isEqualTo("NEW-1");
+            assertThat(recovered.get(2).getUserAgent()).isEqualTo("Mozilla/5.0 Chaska");
+
+            AuditIntegrityReport integrityReport = integrityVerificationService.verifyCompleteAuditTrail();
+            assertThat(integrityReport.isTampered()).isFalse();
+            assertThat(integrityReport.compromisedLogIds()).isEmpty();
+        } finally {
+            restartedWorker.stop();
+        }
     }
 }

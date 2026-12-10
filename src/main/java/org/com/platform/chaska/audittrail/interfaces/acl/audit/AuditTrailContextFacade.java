@@ -73,6 +73,7 @@ public class AuditTrailContextFacade {
     private final AuditEventTypeRepository auditEventTypeRepository;
     private final AuditQueueProducer auditQueueProducer;
     private final TransactionTemplate requiresNewTransactionTemplate;
+    private final TransactionTemplate readOnlyTransactionTemplate;
 
     @Value("${security.audit.hmac-secret:ChaskaZeroTrustHmacSecretKey2026!}")
     private String auditHmacSecret;
@@ -99,8 +100,14 @@ public class AuditTrailContextFacade {
             TransactionTemplate template = new TransactionTemplate(transactionManager);
             template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             this.requiresNewTransactionTemplate = template;
+
+            TransactionTemplate readOnly = new TransactionTemplate(transactionManager);
+            readOnly.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+            readOnly.setReadOnly(true);
+            this.readOnlyTransactionTemplate = readOnly;
         } else {
             this.requiresNewTransactionTemplate = null;
+            this.readOnlyTransactionTemplate = null;
         }
     }
 
@@ -528,8 +535,9 @@ public class AuditTrailContextFacade {
     /**
      * Queries immutable audit logs matching any of the supplied {@code resourceIds} (e.g. documentId,
      * versionIds, slotIds) ordered from newest to oldest, verifying HMAC and chain linkage per entry.
+     * Flushes any pending outbox events strictly before opening the read-only query transaction so
+     * no thread holds two simultaneous HikariCP connections.
      */
-    @Transactional(readOnly = true)
     public List<DocumentTraceabilityLogEntry> findLogsByResourceIds(List<String> resourceIds, int limit) {
         if (resourceIds == null || resourceIds.isEmpty()) {
             return List.of();
@@ -546,6 +554,16 @@ public class AuditTrailContextFacade {
             return List.of();
         }
         int safeLimit = Math.max(1, Math.min(limit, 1000));
+        if (readOnlyTransactionTemplate != null) {
+            List<DocumentTraceabilityLogEntry> result = readOnlyTransactionTemplate.execute(
+                    status -> queryVerifiedTraceabilityLogs(sanitizedIds, safeLimit)
+            );
+            return result != null ? result : List.of();
+        }
+        return queryVerifiedTraceabilityLogs(sanitizedIds, safeLimit);
+    }
+
+    private List<DocumentTraceabilityLogEntry> queryVerifiedTraceabilityLogs(List<String> sanitizedIds, int safeLimit) {
         return immutableAuditLogRepository
                 .findByResourceIdInOrderByEventTimestampDescLogIdDesc(sanitizedIds)
                 .stream()
