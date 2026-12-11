@@ -5,19 +5,24 @@ import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSInteger;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.pdfwriter.compress.CompressParameters;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.PDResources;
+import org.apache.pdfbox.pdmodel.common.PDMetadata;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationFreeText;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationRubberStamp;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceDictionary;
 import org.apache.pdfbox.pdmodel.interactive.annotation.PDAppearanceStream;
+import org.apache.pdfbox.pdmodel.interactive.digitalsignature.ExternalSigningSupport;
 import org.apache.pdfbox.pdmodel.interactive.digitalsignature.PDSignature;
 import org.apache.pdfbox.pdmodel.interactive.form.PDAcroForm;
 import org.apache.pdfbox.pdmodel.interactive.form.PDSignatureField;
@@ -31,6 +36,9 @@ import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.bouncycastle.cert.jcajce.JcaCertStore;
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.cms.CMSProcessableByteArray;
+import org.bouncycastle.cms.CMSSignedData;
+import org.bouncycastle.cms.CMSSignedDataGenerator;
 import org.bouncycastle.cms.jcajce.JcaSignerInfoGeneratorBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.operator.ContentSigner;
@@ -348,6 +356,396 @@ class PdfSignatureForensicAnalyzerUnitTest {
         assertThat(report.visualForgeryWarnings())
                 .extracting(VisualForgeryWarningInfo::vectorCode)
                 .contains("DOCMDP_CERTIFICATION_VIOLATION");
+    }
+
+    @Test
+    @DisplayName("Should emit 0 warnings for legitimate Peruvian SGD/IOFE invisible /Sig with matching multi-line page legend and statutory footer")
+    void shouldAllowLegitimateSgdInvisibleSigWithMatchingMultiLinePageLegend() throws Exception {
+        byte[] sgdPdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD), 11);
+                cs.newLineAtOffset(72, 700);
+                cs.showText("RESOLUCION DE PRESIDENCIA N 000045-2026-PRE/INDECOPI");
+                cs.newLineAtOffset(0, -40);
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 10);
+                cs.showText("Firmado digitalmente por");
+                cs.newLineAtOffset(0, -14);
+                cs.showText("VERONICA VIOLETA ROJAS MONTES");
+                cs.newLineAtOffset(0, -14);
+                cs.showText("Presidenta Ejecutiva");
+                cs.newLineAtOffset(0, -30);
+                cs.showText("Visado digitalmente por: MILAGROS MARAVI SUMAR");
+                cs.newLineAtOffset(0, -40);
+                cs.showText("Documento firmado electronicamente en el marco de la Ley N 27269,");
+                cs.newLineAtOffset(0, -14);
+                cs.showText("Ley de Firmas y Certificados Digitales, su Reglamento y modificatorias.");
+                cs.newLineAtOffset(0, -14);
+                cs.showText("La integridad y autoria pueden ser verificadas en firmaperu.gob.pe");
+                cs.endText();
+            }
+            doc.save(baos);
+            sgdPdf = baos.toByteArray();
+        }
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=VERONICA VIOLETA ROJAS MONTES, SERIALNUMBER=DNI-09876543, C=PE", kp,
+                false);
+
+        byte[] signedSgdPdf = signPdfWithInvisibleCades(sgdPdf, cert, kp.getPrivate());
+
+        PdfForensicAnalysisReport report = analyzer.analyze(signedSgdPdf);
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.embeddedSignatures().get(0).signatureCryptographicallyValid()).isTrue();
+        assertThat(report.visualForgeryWarnings()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Should still emit A2_UNLINKED_VISUAL_STAMP when forged page-level stamp claims an impostor signer alongside a valid signature")
+    void shouldStillDetectA2WhenForgedPageLevelStampClaimsImpostorSigner() throws Exception {
+        byte[] forgedBasePdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                cs.newLineAtOffset(72, 700);
+                cs.showText("Resolucion institucional con suplantacion en cuerpo de pagina");
+                cs.newLineAtOffset(0, -280);
+                cs.showText("FIRMADO DIGITALMENTE POR SUPLANTADOR 1");
+                cs.endText();
+            }
+            doc.save(baos);
+            forgedBasePdf = baos.toByteArray();
+        }
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                forgedBasePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        PdfForensicAnalysisReport report = analyzer.analyze(signedPdf);
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.embeddedSignatures().get(0).signatureCryptographicallyValid()).isTrue();
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("A2_UNLINKED_VISUAL_STAMP");
+    }
+
+    @Test
+    @DisplayName("Should allow strictly non-visual trailing /Info + XMP /Metadata update without SHADOW_POST_SIGNATURE_UPDATE")
+    void shouldAllowPureInfoAndXmpMetadataTrailingUpdateWithoutWarnings() throws Exception {
+        byte[] basePdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(72, 700);
+                cs.showText("Publicacion oficial El Peruano sin mutaciones visuales");
+                cs.endText();
+            }
+            doc.save(baos, CompressParameters.NO_COMPRESSION);
+            basePdf = baos.toByteArray();
+        }
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                basePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        // Append a pure non-visual /Info + XMP /Metadata incremental update with classic ASCII xref (ExifTool / Editora Peru)
+        byte[] metadataUpdatedPdf;
+        try (PDDocument doc = Loader.loadPDF(signedPdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDDocumentInformation info = doc.getDocumentInformation();
+            info.setTitle("Norma Legal Publicada");
+            info.setProducer("Editora Peru Metadata Indexer");
+            info.getCOSObject().setNeedToBeUpdated(true);
+
+            String xmpXml = "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+                    + "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+                    + "<rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'/>"
+                    + "</rdf:RDF></x:xmpmeta><?xpacket end='w'?>";
+            PDMetadata metadata = new PDMetadata(doc);
+            metadata.importXMPMetadata(xmpXml.getBytes(StandardCharsets.UTF_8));
+            doc.getDocumentCatalog().setMetadata(metadata);
+            doc.getDocumentCatalog().getCOSObject().setNeedToBeUpdated(true);
+
+            doc.saveIncremental(baos);
+            metadataUpdatedPdf = baos.toByteArray();
+        }
+
+        PdfForensicAnalysisReport report = analyzer.analyze(metadataUpdatedPdf);
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.embeddedSignatures().get(0).signatureCryptographicallyValid()).isTrue();
+        assertThat(report.visualForgeryWarnings()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Should still emit SHADOW_POST_SIGNATURE_UPDATE when trailing update mutates a page Form XObject even alongside /Metadata")
+    void shouldStillDetectShadowUpdateWhenFormXObjectIsMutatedPostSignature() throws Exception {
+        // Create base PDF containing a Form XObject drawn on page 1
+        byte[] basePdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+
+            PDAppearanceStream formXObj = new PDAppearanceStream(doc);
+            formXObj.setBBox(new PDRectangle(0, 0, 200, 40));
+            formXObj.setResources(new PDResources());
+            try (PDPageContentStream fcs = new PDPageContentStream(doc, formXObj)) {
+                fcs.beginText();
+                fcs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                fcs.newLineAtOffset(5, 15);
+                fcs.showText("Monto original: S/ 1,000");
+                fcs.endText();
+            }
+
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.saveGraphicsState();
+                cs.transform(org.apache.pdfbox.util.Matrix.getTranslateInstance(72, 650));
+                cs.drawForm(formXObj);
+                cs.restoreGraphicsState();
+            }
+            doc.save(baos);
+            basePdf = baos.toByteArray();
+        }
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                basePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        // RUB-style Shadow Replace: mutate the Form XObject stream without touching the top-level page stream,
+        // and add /Metadata as camouflage
+        byte[] shadowReplacedPdf;
+        try (PDDocument doc = Loader.loadPDF(signedPdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = doc.getPage(0);
+            PDResources res = page.getResources();
+            for (COSName xObjName : res.getXObjectNames()) {
+                var xObj = res.getXObject(xObjName);
+                if (xObj instanceof PDFormXObject form) {
+                    try (var os = form.getCOSObject().createOutputStream()) {
+                        os.write("BT /F1 11 Tf 5 15 Td (Monto alterado: S/ 999,999) Tj ET"
+                                .getBytes(StandardCharsets.ISO_8859_1));
+                    }
+                    form.getCOSObject().setNeedToBeUpdated(true);
+                }
+            }
+            PDDocumentInformation info = doc.getDocumentInformation();
+            info.setTitle("Disguised Metadata Update");
+            info.getCOSObject().setNeedToBeUpdated(true);
+
+            doc.saveIncremental(baos);
+            shadowReplacedPdf = baos.toByteArray();
+        }
+
+        PdfForensicAnalysisReport report = analyzer.analyze(shadowReplacedPdf);
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("SHADOW_POST_SIGNATURE_UPDATE");
+    }
+
+    @Test
+    @DisplayName("Should emit SHADOW_POST_SIGNATURE_UPDATE when trailing xref aliases two objects to the same offset (RUB EXT-SHD-01 pattern)")
+    void shouldDetectShadowUpdateOnTrailingXrefOffsetAliasing() throws Exception {
+        byte[] basePdf = createBasePdf("Documento protegido contra alias de offset en xref");
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                basePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        long rootObjNum;
+        long infoObjNum;
+        long prevXref;
+        try (PDDocument doc = Loader.loadPDF(signedPdf)) {
+            var trailer = doc.getDocument().getTrailer();
+            rootObjNum = trailer.getItem(COSName.ROOT).getKey().getNumber();
+            infoObjNum = trailer.getItem(COSName.INFO) != null && trailer.getItem(COSName.INFO).getKey() != null
+                    ? trailer.getItem(COSName.INFO).getKey().getNumber()
+                    : 90L;
+            prevXref = doc.getDocument().getStartXref();
+        }
+
+        // Craft trailing incremental update aliasing infoObjNum and another object (infoObjNum + 1) to the SAME offset
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        baos.write(signedPdf);
+        baos.write('\n');
+        int objOffset = baos.size();
+        String objDef = infoObjNum + " 0 obj\n<< /Title (Aliased Metadata) >>\nendobj\n";
+        baos.write(objDef.getBytes(StandardCharsets.ISO_8859_1));
+        int xrefOffset = baos.size();
+        String offsetStr = String.format("%010d", objOffset);
+        String xrefAndTrailer = "xref\n"
+                + infoObjNum + " 2\n"
+                + offsetStr + " 00000 n \n"
+                + offsetStr + " 00000 n \n"
+                + "trailer\n<< /Size " + (infoObjNum + 2)
+                + " /Root " + rootObjNum + " 0 R"
+                + " /Info " + infoObjNum + " 0 R"
+                + " /Prev " + prevXref + " >>\n"
+                + "startxref\n" + xrefOffset + "\n%%EOF\n";
+        baos.write(xrefAndTrailer.getBytes(StandardCharsets.ISO_8859_1));
+
+        PdfForensicAnalysisReport report = analyzer.analyze(baos.toByteArray());
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("SHADOW_POST_SIGNATURE_UPDATE");
+    }
+
+    @Test
+    @DisplayName("Should emit SHADOW_POST_SIGNATURE_UPDATE when trailing xref frees an object with objNum > 0 (RUB EXT-SHD-06 pattern)")
+    void shouldDetectShadowUpdateOnTrailingXrefFreeingPositiveObjectNumber() throws Exception {
+        byte[] basePdf = createBasePdf("Documento protegido contra liberacion de objetos en xref");
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                basePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        long rootObjNum;
+        long infoObjNum;
+        long prevXref;
+        try (PDDocument doc = Loader.loadPDF(signedPdf)) {
+            var trailer = doc.getDocument().getTrailer();
+            rootObjNum = trailer.getItem(COSName.ROOT).getKey().getNumber();
+            infoObjNum = trailer.getItem(COSName.INFO) != null && trailer.getItem(COSName.INFO).getKey() != null
+                    ? trailer.getItem(COSName.INFO).getKey().getNumber()
+                    : 90L;
+            prevXref = doc.getDocument().getStartXref();
+        }
+
+        // Craft trailing incremental update with valid /Info obj + a free ('f') entry for objNum 99 > 0
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        baos.write(signedPdf);
+        baos.write('\n');
+        int objOffset = baos.size();
+        String objDef = infoObjNum + " 0 obj\n<< /Title (Freeing Attack Metadata) >>\nendobj\n";
+        baos.write(objDef.getBytes(StandardCharsets.ISO_8859_1));
+        int xrefOffset = baos.size();
+        String offsetStr = String.format("%010d", objOffset);
+        String xrefAndTrailer = "xref\n"
+                + infoObjNum + " 1\n"
+                + offsetStr + " 00000 n \n"
+                + "99 1\n"
+                + "0000000000 65535 f \n"
+                + "trailer\n<< /Size 100"
+                + " /Root " + rootObjNum + " 0 R"
+                + " /Info " + infoObjNum + " 0 R"
+                + " /Prev " + prevXref + " >>\n"
+                + "startxref\n" + xrefOffset + "\n%%EOF\n";
+        baos.write(xrefAndTrailer.getBytes(StandardCharsets.ISO_8859_1));
+
+        PdfForensicAnalysisReport report = analyzer.analyze(baos.toByteArray());
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("SHADOW_POST_SIGNATURE_UPDATE");
+    }
+
+    @Test
+    @DisplayName("Should emit SHADOW_POST_SIGNATURE_UPDATE when trailing update flips widget /F visibility flag (RUB EXT-SHD-03 pattern)")
+    void shouldDetectShadowUpdateOnTrailingWidgetFlagFlip() throws Exception {
+        byte[] basePdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(72, 700);
+                cs.showText("Documento protegido contra ocultamiento de widget post-firma");
+                cs.endText();
+            }
+            doc.save(baos, CompressParameters.NO_COMPRESSION);
+            basePdf = baos.toByteArray();
+        }
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        X509Certificate cert = issueCert("CN=CARLOS MENDOZA, SERIALNUMBER=DNI-23837036, C=PE", kp, false);
+
+        byte[] signedPdf = signPdfIncrementallyCades(
+                basePdf, cert, kp.getPrivate(), null, null,
+                "Carlos Mendoza", "23837036", SignatureRole.APPROVER, 42f, 120f);
+
+        // Append classic-xref trailing update flipping /F flag on the existing signature widget alongside an /Info update
+        byte[] flagFlippedPdf;
+        try (PDDocument doc = Loader.loadPDF(signedPdf); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = doc.getPage(0);
+            var widget = page.getAnnotations().get(0);
+            widget.setHidden(true); // flips /F flag (bit 2: Hidden)
+            widget.getCOSObject().setNeedToBeUpdated(true);
+
+            PDDocumentInformation info = doc.getDocumentInformation();
+            info.setTitle("Disguised Widget Flag Flip");
+            info.getCOSObject().setNeedToBeUpdated(true);
+
+            doc.saveIncremental(baos);
+            flagFlippedPdf = baos.toByteArray();
+        }
+
+        PdfForensicAnalysisReport report = analyzer.analyze(flagFlippedPdf);
+        assertThat(report.embeddedSignatures()).hasSize(1);
+        assertThat(report.visualForgeryWarnings())
+                .extracting(VisualForgeryWarningInfo::vectorCode)
+                .contains("SHADOW_POST_SIGNATURE_UPDATE");
+    }
+
+    private byte[] signPdfWithInvisibleCades(
+            byte[] pdfBytes,
+            X509Certificate signerCert,
+            PrivateKey signerPrivateKey) throws Exception {
+        try (PDDocument doc = Loader.loadPDF(pdfBytes); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDSignature sig = new PDSignature();
+            sig.setFilter(PDSignature.FILTER_ADOBE_PPKLITE);
+            sig.setSubFilter(COSName.getPDFName("ETSI.CAdES.detached"));
+            sig.setSignDate(java.util.Calendar.getInstance());
+            doc.addSignature(sig);
+            ExternalSigningSupport externalSigning = doc.saveIncrementalForExternalSigning(baos);
+            byte[] contentToSign = externalSigning.getContent().readAllBytes();
+
+            CMSSignedDataGenerator cmsGen = new CMSSignedDataGenerator();
+            ContentSigner contentSigner = new JcaContentSignerBuilder("SHA256withRSA")
+                    .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+                    .build(signerPrivateKey);
+            cmsGen.addSignerInfoGenerator(new JcaSignerInfoGeneratorBuilder(
+                    new JcaDigestCalculatorProviderBuilder()
+                            .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+                            .build())
+                    .build(contentSigner, signerCert));
+            cmsGen.addCertificates(new JcaCertStore(List.of(signerCert)));
+            CMSSignedData signedData = cmsGen.generate(new CMSProcessableByteArray(contentToSign), false);
+            externalSigning.setSignature(signedData.getEncoded());
+            return baos.toByteArray();
+        }
     }
 
     private byte[] signPdfIncrementallyCades(
