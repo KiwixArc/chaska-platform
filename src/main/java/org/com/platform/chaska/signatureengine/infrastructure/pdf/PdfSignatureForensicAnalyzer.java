@@ -4,9 +4,13 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSBase;
+import org.apache.pdfbox.cos.COSBoolean;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSName;
+import org.apache.pdfbox.cos.COSNull;
 import org.apache.pdfbox.cos.COSNumber;
+import org.apache.pdfbox.cos.COSObject;
+import org.apache.pdfbox.cos.COSStream;
 import org.apache.pdfbox.cos.COSString;
 import org.apache.pdfbox.pdfparser.PDFStreamParser;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -60,6 +64,7 @@ import org.springframework.stereotype.Service;
 import java.awt.geom.Rectangle2D;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.Security;
 import java.text.Normalizer;
@@ -112,11 +117,47 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
     private static final Pattern ANCHOR_TAG_PATTERN = Pattern.compile("\\[\\[SIG:[^\\]]+\\]\\]");
     private static final Pattern SIGNER_LINE_AFTER_KEYWORD = Pattern.compile(
             "(?i)(?:firmado\\s+digitalmente\\s+por|firmado\\s+por|titular)\\s*[:\\-]\\s*([^|\\r\\n]{3,80})");
+    private static final Pattern PAGE_STAMP_SAME_LINE_KEYWORD_PATTERN = Pattern.compile(
+            "(?i)(?:firmad[oa]\\s+digitalmente\\s+por|validado\\s+digitalmente\\s+por|firmad[oa]\\s+por|titular)\\s*[:\\-]?\\s*([^|\\r\\n]{2,120})");
+    private static final Pattern PAGE_STAMP_SAME_LINE_SEP_PATTERN = Pattern.compile(
+            "(?i)(?:firmad[oa]\\s+digitalmente|firma\\s+digital\\s+verificada|validado\\s+digitalmente|documento\\s+firmado\\s+electr[oó]nicamente)\\s*[:\\-|]\\s*([^|\\r\\n]{2,120})");
+    private static final Pattern PAGE_STAMP_HEADER_ONLY_PATTERN = Pattern.compile(
+            "(?i)^\\s*(?:firmad[oa]\\s+digitalmente|firma\\s+digital\\s+verificada|validado\\s+digitalmente|documento\\s+firmado\\s+electr[oó]nicamente)(?:\\s+por)?\\s*[:\\-]?\\s*$");
+    private static final Pattern URL_OR_DOMAIN_PATTERN = Pattern.compile(
+            "(?i)(?:https?://\\S+|www\\.\\S+|\\b[a-z0-9\\-]+\\.(?:gob\\.pe|pe|org|com|net)(?:/\\S*)?)");
+    private static final Pattern LAST_STARTXREF_PATTERN = Pattern.compile(
+            "startxref\\s+(\\d+)\\s+%%EOF(?:\\s|%[^\\r\\n]*)*$");
+    private static final Pattern TRAILER_PREV_PATTERN = Pattern.compile("/Prev\\s+(\\d+)");
+    private static final Pattern OBJ_HEADER_AT_START_PATTERN = Pattern.compile(
+            "^(\\d+)\\s+(\\d+)\\s+obj(?:\\s|<<|\\[|/|\\(|%|$)");
+    private static final Pattern STREAM_START_PATTERN = Pattern.compile(">>\\s*stream(?:\\r\\n|\\n)");
+    private static final Pattern ENDSTREAM_PATTERN = Pattern.compile("\\bendstream\\b");
+    private static final Pattern TAIL_OBJ_HEADER_PATTERN = Pattern.compile(
+            "(?:^|[\\r\\n])\\s*(\\d+)\\s+(\\d+)\\s+obj(?:\\s|<<|\\[|/|\\(|%|$)");
     private static final Set<String> NON_NAME_TOKENS = Set.of(
             "DNI", "FIRMA", "DIGITAL", "VERIFICADA", "DNIE", "ROL", "FECHA", "SHA", "SHA256",
             "VALIDADO", "FIRMADO", "DIGITALMENTE", "POR", "ELABORACION", "REVISION", "APROBACION",
             "AUTOR", "REVISOR", "APROBADOR", "LOCAL", "UTC", "RFC3161", "CHASCA", "PERU",
             "DOCUMENTO", "FIRMANTE", "AUTORIZADO", "CERTIFICADO", "CERTIFICADA");
+    private static final Set<String> PAGE_STAMP_NON_NAME_TOKENS = Set.of(
+            "DNI", "FIRMA", "DIGITAL", "VERIFICADA", "DNIE", "ROL", "FECHA", "SHA", "SHA256",
+            "VALIDADO", "FIRMADO", "FIRMADA", "DIGITALMENTE", "POR", "ELABORACION", "REVISION", "APROBACION",
+            "AUTOR", "REVISOR", "APROBADOR", "LOCAL", "UTC", "RFC3161", "CHASCA", "PERU",
+            "DOCUMENTO", "FIRMANTE", "AUTORIZADO", "CERTIFICADO", "CERTIFICADA",
+            "GERENTE", "GENERAL", "PRESIDENTA", "PRESIDENTE", "EJECUTIVA", "EJECUTIVO",
+            "JEFE", "JEFA", "DIRECTOR", "DIRECTORA", "OFICINA", "LEY", "MARCO", "COPIA",
+            "AUTENTICA", "IMPRIMIBLE", "RESOLUCION", "ELECTRONICO", "ELECTRONICA",
+            "ARCHIVADO", "FIRMAS", "CERTIFICADOS", "DIGITALES", "REGLAMENTO", "MODIFICATORIAS",
+            "INTEGRIDAD", "AUTORIA", "VERIFICADAS", "DEL", "DE", "LA", "EL", "EN", "CON",
+            "LOS", "LAS", "UNA", "UNO", "ESTE", "ESTA", "SU", "SUS", "AL", "LO", "SE", "PARA",
+            "PUEDEN", "SER", "CONFORME", "AMPARO", "APLICANDO", "DISPUESTO", "ART", "ARTICULO",
+            "DECRETO", "SUPREMO", "PCM", "DISPOSICION", "COMPLEMENTARIA", "FINAL", "TERCERA",
+            "AUTENTICIDAD", "CONTRASTADAS", "TRAVES", "SIGUIENTE", "DIRECCION", "WEB",
+            "URL", "HTTP", "HTTPS", "WWW", "GOB", "PE", "FIRMAPERU", "INDECOPI", "ENTIDAD",
+            "FUNCIONARIO", "COMPETENTE", "ELECTRONICAMENTE", "MOTIVO", "SOY", "DOY",
+            "FAU", "HARD", "SOFT", "GERENCIA", "PRESIDENCIA", "SECRETARIO", "SECRETARIA",
+            "SUBDIRECTOR", "SUBDIRECTORA", "UNIDAD", "AREA", "OFICIAL", "VALIDACION",
+            "VERIFICACION", "CODIGO", "CLAVE", "ACCESO", "VERIFICAR");
 
     static {
         if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
@@ -339,8 +380,11 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
         // Check tail after the latest signature
         if (latestCoverage.coveredEnd() < trimmedLength) {
             byte[] prefixBytes = Arrays.copyOf(pdfBytes, (int) latestCoverage.coveredEnd());
+            byte[] tailBytes = Arrays.copyOfRange(pdfBytes, (int) latestCoverage.coveredEnd(), trimmedLength);
             boolean pureDssUpdate = dssDict != null && isPureDssUpdate(prefixBytes, fullDoc);
-            if (!pureDssUpdate) {
+            boolean pureMetadataUpdate = !pureDssUpdate
+                    && isPureMetadataOnlyUpdate(prefixBytes, fullDoc, tailBytes, latestCoverage.coveredEnd());
+            if (!pureDssUpdate && !pureMetadataUpdate) {
                 warnings.add(new VisualForgeryWarningInfo(
                         "SHADOW_POST_SIGNATURE_UPDATE",
                         "CRITICAL",
@@ -410,6 +454,883 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
         } catch (Exception ex) {
             return false;
         }
+    }
+
+    private boolean isPureMetadataOnlyUpdate(
+            byte[] prefixBytes,
+            PDDocument fullDoc,
+            byte[] tailBytes,
+            long coveredEnd) {
+        if (tailBytes == null || tailBytes.length == 0) {
+            return false;
+        }
+        try (PDDocument prefixDoc = Loader.loadPDF(prefixBytes)) {
+            // (a) Same page count, same signature dictionary count, and unchanged /Root object number
+            if (prefixDoc.getNumberOfPages() != fullDoc.getNumberOfPages()) {
+                return false;
+            }
+            if (prefixDoc.getSignatureDictionaries().size() != fullDoc.getSignatureDictionaries().size()) {
+                return false;
+            }
+            COSDictionary prefixTrailer = prefixDoc.getDocument().getTrailer();
+            COSDictionary fullTrailer = fullDoc.getDocument().getTrailer();
+            Long prefixRootObjNum = extractIndirectObjectNumber(prefixTrailer, COSName.ROOT);
+            Long fullRootObjNum = extractIndirectObjectNumber(fullTrailer, COSName.ROOT);
+            if (prefixRootObjNum == null || fullRootObjNum == null || !prefixRootObjNum.equals(fullRootObjNum)) {
+                return false;
+            }
+
+            // (b) No page content or annotation-count mutation
+            if (hasUnauthorizedPageMutation(prefixDoc, fullDoc, true)) {
+                return false;
+            }
+
+            // (c) & (d) Every page's boxes, /Resources (XObjects/Forms/Images & Fonts), and annotations unchanged
+            for (int p = 0; p < prefixDoc.getNumberOfPages(); p++) {
+                PDPage prefixPage = prefixDoc.getPage(p);
+                PDPage fullPage = fullDoc.getPage(p);
+
+                if (prefixPage.getRotation() != fullPage.getRotation()
+                        || !rectanglesEqual(prefixPage.getMediaBox(), fullPage.getMediaBox())
+                        || !rectanglesEqual(prefixPage.getCropBox(), fullPage.getCropBox())) {
+                    return false;
+                }
+                if (!arePageResourcesUnchanged(prefixPage.getResources(), fullPage.getResources(), new HashSet<>())) {
+                    return false;
+                }
+                if (!arePageAnnotationsUnchanged(prefixPage, fullPage)) {
+                    return false;
+                }
+            }
+
+            // (e) /AcroForm field count, field names, flags, values, and widgets identical
+            if (!isAcroFormUnchanged(prefixDoc, fullDoc)) {
+                return false;
+            }
+
+            // (f) /Catalog keys excluding /Metadata and /DSS identical; sensitive catalog entries unchanged
+            COSDictionary prefixCatalog = prefixDoc.getDocumentCatalog().getCOSObject();
+            COSDictionary fullCatalog = fullDoc.getDocumentCatalog().getCOSObject();
+            if (!catalogEntriesIdenticalExceptMetadataAndDss(prefixCatalog, fullCatalog)) {
+                return false;
+            }
+
+            List<COSName> sensitiveCatalogKeys = List.of(
+                    COSName.OPEN_ACTION,
+                    COSName.AA,
+                    COSName.NAMES,
+                    COSName.getPDFName("JavaScript"),
+                    COSName.getPDFName("Perms"));
+            for (COSName key : sensitiveCatalogKeys) {
+                COSBase prevVal = prefixCatalog.getDictionaryObject(key);
+                COSBase newVal = fullCatalog.getDictionaryObject(key);
+                if (!cosValuesStructurallyEqual(prevVal, newVal, new HashSet<>(), 0)) {
+                    return false;
+                }
+            }
+
+            // (g) Build strict allowed object number set {infoObjNum, metadataObjNum, catalogObjNum}
+            Set<Long> allowedObjNums = new HashSet<>();
+
+            COSBase infoVal = fullTrailer.getDictionaryObject(COSName.INFO);
+            boolean hasInfo = infoVal instanceof COSDictionary infoDict && !infoDict.keySet().isEmpty();
+            if (infoVal instanceof COSDictionary) {
+                Long infoObjNum = extractIndirectObjectNumber(fullTrailer, COSName.INFO);
+                if (infoObjNum != null && infoObjNum > 0) {
+                    allowedObjNums.add(infoObjNum);
+                }
+            }
+
+            COSBase metaVal = fullCatalog.getDictionaryObject(COSName.METADATA);
+            boolean hasValidXmpMetadata = metaVal instanceof COSStream metaStream
+                    && COSName.METADATA.equals(metaStream.getCOSName(COSName.TYPE))
+                    && COSName.getPDFName("XML").equals(metaStream.getCOSName(COSName.SUBTYPE));
+            if (hasValidXmpMetadata) {
+                Long metadataObjNum = extractIndirectObjectNumber(fullCatalog, COSName.METADATA);
+                if (metadataObjNum != null && metadataObjNum > 0) {
+                    allowedObjNums.add(metadataObjNum);
+                }
+            }
+
+            if (!hasValidXmpMetadata && !hasInfo) {
+                return false;
+            }
+
+            // Catalog objNum is allowed solely because catalogEntriesIdenticalExceptMetadataAndDss passed above
+            if (fullRootObjNum > 0) {
+                allowedObjNums.add(fullRootObjNum);
+            }
+
+            if (allowedObjNums.isEmpty()) {
+                return false;
+            }
+
+            // (h) Fail-closed raw trailing-xref & object-header allowlist check
+            return verifyTrailingXrefOnlyTouchesAllowedObjects(tailBytes, coveredEnd, allowedObjNums);
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private boolean catalogEntriesIdenticalExceptMetadataAndDss(
+            COSDictionary prefixCatalog,
+            COSDictionary fullCatalog) throws IOException {
+        COSName metadataKey = COSName.METADATA;
+        COSName dssKey = COSName.getPDFName("DSS");
+
+        Set<COSName> prefixKeys = new HashSet<>(prefixCatalog.keySet());
+        prefixKeys.remove(metadataKey);
+        prefixKeys.remove(dssKey);
+
+        Set<COSName> fullKeys = new HashSet<>(fullCatalog.keySet());
+        fullKeys.remove(metadataKey);
+        fullKeys.remove(dssKey);
+
+        if (!prefixKeys.equals(fullKeys)) {
+            return false;
+        }
+
+        for (COSName key : prefixKeys) {
+            Long prevObjNum = extractIndirectObjectNumber(prefixCatalog, key);
+            Long newObjNum = extractIndirectObjectNumber(fullCatalog, key);
+            if (prevObjNum != null || newObjNum != null) {
+                if (!Objects.equals(prevObjNum, newObjNum)) {
+                    return false;
+                }
+            } else {
+                COSBase prevVal = prefixCatalog.getDictionaryObject(key);
+                COSBase newVal = fullCatalog.getDictionaryObject(key);
+                if (!cosValuesStructurallyEqual(prevVal, newVal, new HashSet<>(), 0)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private Long extractIndirectObjectNumber(COSDictionary container, COSName key) {
+        if (container == null || key == null) {
+            return null;
+        }
+        COSBase raw = container.getItem(key);
+        if (raw == null) {
+            return null;
+        }
+        if (raw.getKey() != null) {
+            return raw.getKey().getNumber();
+        }
+        if (raw instanceof COSObject cosObj) {
+            return cosObj.getObjectNumber();
+        }
+        COSBase resolved = container.getDictionaryObject(key);
+        if (resolved != null && resolved.getKey() != null) {
+            return resolved.getKey().getNumber();
+        }
+        return null;
+    }
+
+    private boolean verifyTrailingXrefOnlyTouchesAllowedObjects(
+            byte[] tailBytes,
+            long coveredEnd,
+            Set<Long> allowedObjNums) {
+        String tailStr = new String(tailBytes, StandardCharsets.ISO_8859_1);
+        long tailEndAbs = coveredEnd + tailBytes.length;
+
+        Matcher startXrefMatcher = LAST_STARTXREF_PATTERN.matcher(tailStr);
+        if (!startXrefMatcher.find()) {
+            return false;
+        }
+
+        long currentXrefOffset;
+        try {
+            currentXrefOffset = Long.parseLong(startXrefMatcher.group(1));
+        } catch (NumberFormatException ex) {
+            return false;
+        }
+        if (currentXrefOffset < coveredEnd || currentXrefOffset >= tailEndAbs) {
+            return false;
+        }
+
+        Set<Long> visitedXrefOffsets = new HashSet<>();
+        Set<Long> seenInUseOffsets = new HashSet<>();
+        Set<Long> xrefInUseObjNums = new HashSet<>();
+
+        int maxIncrementalUpdates = 16;
+        int updateCount = 0;
+
+        while (currentXrefOffset >= coveredEnd) {
+            if (++updateCount > maxIncrementalUpdates || !visitedXrefOffsets.add(currentXrefOffset)) {
+                return false;
+            }
+            if (currentXrefOffset >= tailEndAbs) {
+                return false;
+            }
+
+            int pos = (int) (currentXrefOffset - coveredEnd);
+            pos = skipPdfWhitespaceAndComments(tailStr, pos);
+
+            // Must be standard ASCII "xref" table (fail closed on XRef streams or malformed xref)
+            if (!matchesKeyword(tailStr, pos, "xref")) {
+                return false;
+            }
+            pos += 4;
+
+            int subsectionCount = 0;
+            boolean foundTrailer = false;
+
+            while (pos < tailStr.length()) {
+                pos = skipPdfWhitespaceAndComments(tailStr, pos);
+                if (matchesKeyword(tailStr, pos, "trailer")) {
+                    pos += 7;
+                    foundTrailer = true;
+                    break;
+                }
+
+                // Parse subsection header: <startObjNum> <entryCount>
+                Token startTok = readPdfToken(tailStr, pos);
+                if (startTok == null) {
+                    return false;
+                }
+                pos = startTok.nextPos();
+                Token countTok = readPdfToken(tailStr, pos);
+                if (countTok == null) {
+                    return false;
+                }
+                pos = countTok.nextPos();
+
+                long startObjNum;
+                int entryCount;
+                try {
+                    startObjNum = Long.parseLong(startTok.value());
+                    entryCount = Integer.parseInt(countTok.value());
+                } catch (NumberFormatException ex) {
+                    return false;
+                }
+                if (startObjNum < 0 || entryCount < 0) {
+                    return false;
+                }
+                subsectionCount++;
+
+                for (int k = 0; k < entryCount; k++) {
+                    Token offsetTok = readPdfToken(tailStr, pos);
+                    if (offsetTok == null) {
+                        return false;
+                    }
+                    pos = offsetTok.nextPos();
+                    Token genTok = readPdfToken(tailStr, pos);
+                    if (genTok == null) {
+                        return false;
+                    }
+                    pos = genTok.nextPos();
+                    Token flagTok = readPdfToken(tailStr, pos);
+                    if (flagTok == null) {
+                        return false;
+                    }
+                    pos = flagTok.nextPos();
+
+                    long entryOffset;
+                    long entryGen;
+                    try {
+                        entryOffset = Long.parseLong(offsetTok.value());
+                        entryGen = Long.parseLong(genTok.value());
+                    } catch (NumberFormatException ex) {
+                        return false;
+                    }
+
+                    long objNum = startObjNum + k;
+                    String flag = flagTok.value();
+                    if ("f".equals(flag)) {
+                        // Freeing any object with objNum > 0 is forbidden (blocks EXT-SHD-06)
+                        if (objNum > 0) {
+                            return false;
+                        }
+                    } else if ("n".equals(flag)) {
+                        // Must point strictly inside tailBytes (blocks pre-signature re-pointing like EXT-SHD-06)
+                        if (entryOffset < coveredEnd || entryOffset >= tailEndAbs) {
+                            return false;
+                        }
+                        // Offsets must be strictly distinct (blocks offset aliasing like EXT-SHD-01)
+                        if (!seenInUseOffsets.add(entryOffset)) {
+                            return false;
+                        }
+                        // Verify matching "<objNum> <gen> obj" header at the exact offset
+                        if (!verifyObjectHeaderAtOffset(tailStr, (int) (entryOffset - coveredEnd), objNum, entryGen)) {
+                            return false;
+                        }
+                        xrefInUseObjNums.add(objNum);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+
+            if (!foundTrailer || subsectionCount == 0) {
+                return false;
+            }
+
+            // Inspect trailer dictionary up to the next startxref for chained /Prev inside tailBytes
+            int nextStartXrefIdx = tailStr.indexOf("startxref", pos);
+            if (nextStartXrefIdx < 0) {
+                return false;
+            }
+            String trailerSlice = tailStr.substring(pos, nextStartXrefIdx);
+            Matcher prevMatcher = TRAILER_PREV_PATTERN.matcher(trailerSlice);
+            if (prevMatcher.find()) {
+                long prevOffset;
+                try {
+                    prevOffset = Long.parseLong(prevMatcher.group(1));
+                } catch (NumberFormatException ex) {
+                    return false;
+                }
+                if (prevOffset >= coveredEnd) {
+                    currentXrefOffset = prevOffset;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if (xrefInUseObjNums.isEmpty()) {
+            return false;
+        }
+
+        // Every in-use object in trailing xref must be in {infoObjNum, metadataObjNum, catalogObjNum}
+        for (Long objNum : xrefInUseObjNums) {
+            if (!allowedObjNums.contains(objNum)) {
+                return false;
+            }
+        }
+
+        // Verify every "N G obj" header present in tailBytes (outside stream payloads) is in xrefInUseObjNums & allowedObjNums
+        Set<Long> definedObjNumsInTail = extractObjectNumbersDefinedInTail(tailStr);
+        if (definedObjNumsInTail.isEmpty()) {
+            return false;
+        }
+        for (Long definedObjNum : definedObjNumsInTail) {
+            if (!xrefInUseObjNums.contains(definedObjNum) || !allowedObjNums.contains(definedObjNum)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private Set<Long> extractObjectNumbersDefinedInTail(String tailStr) {
+        // Mask out stream...endstream payloads so XML/binary contents cannot trigger false matches
+        StringBuilder nonStreamText = new StringBuilder(tailStr.length());
+        int cursor = 0;
+        while (cursor < tailStr.length()) {
+            Matcher streamStart = STREAM_START_PATTERN.matcher(tailStr);
+            if (!streamStart.find(cursor)) {
+                nonStreamText.append(tailStr, cursor, tailStr.length());
+                break;
+            }
+            nonStreamText.append(tailStr, cursor, streamStart.end());
+            Matcher endStream = ENDSTREAM_PATTERN.matcher(tailStr);
+            if (!endStream.find(streamStart.end())) {
+                // Malformed unclosed stream -> do not skip; let remaining text be scanned
+                nonStreamText.append(tailStr, streamStart.end(), tailStr.length());
+                break;
+            }
+            nonStreamText.append('\n');
+            cursor = endStream.end();
+        }
+
+        Set<Long> objNums = new HashSet<>();
+        Matcher headerMatcher = TAIL_OBJ_HEADER_PATTERN.matcher(nonStreamText);
+        while (headerMatcher.find()) {
+            try {
+                objNums.add(Long.parseLong(headerMatcher.group(1)));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return objNums;
+    }
+
+    private boolean verifyObjectHeaderAtOffset(String tailStr, int relOffset, long expectedObjNum, long expectedGen) {
+        if (relOffset < 0 || relOffset >= tailStr.length()) {
+            return false;
+        }
+        int idx = skipPdfWhitespaceAndComments(tailStr, relOffset);
+        int end = Math.min(tailStr.length(), idx + 48);
+        String slice = tailStr.substring(idx, end);
+        Matcher m = OBJ_HEADER_AT_START_PATTERN.matcher(slice);
+        if (!m.find()) {
+            return false;
+        }
+        try {
+            return Long.parseLong(m.group(1)) == expectedObjNum
+                    && Long.parseLong(m.group(2)) == expectedGen;
+        } catch (NumberFormatException ex) {
+            return false;
+        }
+    }
+
+    private int skipPdfWhitespaceAndComments(String s, int pos) {
+        int n = s.length();
+        while (pos < n) {
+            char c = s.charAt(pos);
+            if (isPdfWhitespace(c)) {
+                pos++;
+            } else if (c == '%') {
+                while (pos < n && s.charAt(pos) != '\n' && s.charAt(pos) != '\r') {
+                    pos++;
+                }
+            } else {
+                break;
+            }
+        }
+        return pos;
+    }
+
+    private boolean matchesKeyword(String s, int pos, String keyword) {
+        int end = pos + keyword.length();
+        if (pos < 0 || end > s.length() || !s.startsWith(keyword, pos)) {
+            return false;
+        }
+        if (end == s.length()) {
+            return true;
+        }
+        char next = s.charAt(end);
+        return isPdfWhitespace(next) || next == '<' || next == '%';
+    }
+
+    private Token readPdfToken(String s, int pos) {
+        pos = skipPdfWhitespaceAndComments(s, pos);
+        int n = s.length();
+        if (pos >= n) {
+            return null;
+        }
+        int start = pos;
+        while (pos < n && !isPdfWhitespace(s.charAt(pos)) && s.charAt(pos) != '%') {
+            pos++;
+        }
+        if (pos == start) {
+            return null;
+        }
+        return new Token(s.substring(start, pos), pos);
+    }
+
+    private boolean isPdfWhitespace(char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\0';
+    }
+
+    private record Token(String value, int nextPos) {
+    }
+
+    private boolean arePageResourcesUnchanged(PDResources prefixRes, PDResources fullRes, Set<COSBase> visitedPrefix)
+            throws IOException {
+        if (prefixRes == null && fullRes == null) {
+            return true;
+        }
+        Set<COSName> prefixXObjNames = prefixRes != null ? toCosNameSet(prefixRes.getXObjectNames()) : Set.of();
+        Set<COSName> fullXObjNames = fullRes != null ? toCosNameSet(fullRes.getXObjectNames()) : Set.of();
+        if (!prefixXObjNames.equals(fullXObjNames)) {
+            return false;
+        }
+        for (COSName xObjName : prefixXObjNames) {
+            PDXObject x1 = prefixRes.getXObject(xObjName);
+            PDXObject x2 = fullRes.getXObject(xObjName);
+            if ((x1 == null) != (x2 == null)) {
+                return false;
+            }
+            if (x1 != null) {
+                if (!x1.getClass().equals(x2.getClass())) {
+                    return false;
+                }
+                if (!areStreamsEqual(x1.getCOSObject(), x2.getCOSObject())) {
+                    return false;
+                }
+                if (x1 instanceof PDImageXObject img1 && x2 instanceof PDImageXObject img2) {
+                    if (img1.getWidth() != img2.getWidth()
+                            || img1.getHeight() != img2.getHeight()
+                            || img1.getBitsPerComponent() != img2.getBitsPerComponent()) {
+                        return false;
+                    }
+                } else if (x1 instanceof PDFormXObject form1 && x2 instanceof PDFormXObject form2) {
+                    if (!rectanglesEqual(form1.getBBox(), form2.getBBox())) {
+                        return false;
+                    }
+                    if (visitedPrefix.add(form1.getCOSObject())
+                            && !arePageResourcesUnchanged(form1.getResources(), form2.getResources(), visitedPrefix)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        Set<COSName> prefixFontNames = prefixRes != null ? toCosNameSet(prefixRes.getFontNames()) : Set.of();
+        Set<COSName> fullFontNames = fullRes != null ? toCosNameSet(fullRes.getFontNames()) : Set.of();
+        if (!prefixFontNames.equals(fullFontNames)) {
+            return false;
+        }
+        if (!prefixFontNames.isEmpty()) {
+            COSDictionary prefixFontsDict = prefixRes.getCOSObject().getCOSDictionary(COSName.FONT);
+            COSDictionary fullFontsDict = fullRes.getCOSObject().getCOSDictionary(COSName.FONT);
+            if ((prefixFontsDict == null) != (fullFontsDict == null)) {
+                return false;
+            }
+            if (prefixFontsDict != null) {
+                for (COSName fontName : prefixFontNames) {
+                    COSDictionary f1 = prefixFontsDict.getCOSDictionary(fontName);
+                    COSDictionary f2 = fullFontsDict.getCOSDictionary(fontName);
+                    if (!areFontDictionariesUnchanged(f1, f2, new HashSet<>())) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean areFontDictionariesUnchanged(COSDictionary f1, COSDictionary f2, Set<COSBase> visited)
+            throws IOException {
+        if (f1 == null && f2 == null) {
+            return true;
+        }
+        if (f1 == null || f2 == null) {
+            return false;
+        }
+        if (!visited.add(f1)) {
+            return true;
+        }
+        if (!Objects.equals(f1.getCOSName(COSName.SUBTYPE), f2.getCOSName(COSName.SUBTYPE))
+                || !Objects.equals(f1.getCOSName(COSName.BASE_FONT), f2.getCOSName(COSName.BASE_FONT))) {
+            return false;
+        }
+        if (!cosValuesStructurallyEqual(
+                f1.getDictionaryObject(COSName.ENCODING),
+                f2.getDictionaryObject(COSName.ENCODING),
+                new HashSet<>(),
+                0)) {
+            return false;
+        }
+        if (!areStreamsEqual(
+                getCosStream(f1, COSName.TO_UNICODE),
+                getCosStream(f2, COSName.TO_UNICODE))) {
+            return false;
+        }
+        COSDictionary fd1 = f1.getCOSDictionary(COSName.FONT_DESC);
+        COSDictionary fd2 = f2.getCOSDictionary(COSName.FONT_DESC);
+        if ((fd1 == null) != (fd2 == null)) {
+            return false;
+        }
+        if (fd1 != null) {
+            for (COSName fileKey : List.of(COSName.FONT_FILE, COSName.FONT_FILE2, COSName.FONT_FILE3)) {
+                if (!areStreamsEqual(getCosStream(fd1, fileKey), getCosStream(fd2, fileKey))) {
+                    return false;
+                }
+            }
+        }
+        COSBase desc1 = f1.getDictionaryObject(COSName.DESCENDANT_FONTS);
+        COSBase desc2 = f2.getDictionaryObject(COSName.DESCENDANT_FONTS);
+        if ((desc1 == null) != (desc2 == null)) {
+            return false;
+        }
+        if (desc1 instanceof COSArray arr1 && desc2 instanceof COSArray arr2) {
+            if (arr1.size() != arr2.size()) {
+                return false;
+            }
+            for (int i = 0; i < arr1.size(); i++) {
+                COSBase item1 = arr1.getObject(i);
+                COSBase item2 = arr2.getObject(i);
+                if (item1 instanceof COSDictionary d1 && item2 instanceof COSDictionary d2) {
+                    if (!areFontDictionariesUnchanged(d1, d2, visited)) {
+                        return false;
+                    }
+                } else if (!cosValuesStructurallyEqual(item1, item2, new HashSet<>(), 0)) {
+                    return false;
+                }
+            }
+        } else if (desc1 != null) {
+            return false;
+        }
+        COSDictionary charProcs1 = f1.getCOSDictionary(COSName.CHAR_PROCS);
+        COSDictionary charProcs2 = f2.getCOSDictionary(COSName.CHAR_PROCS);
+        if ((charProcs1 == null) != (charProcs2 == null)) {
+            return false;
+        }
+        if (charProcs1 != null) {
+            if (!charProcs1.keySet().equals(charProcs2.keySet())) {
+                return false;
+            }
+            for (COSName k : charProcs1.keySet()) {
+                if (!areStreamsEqual(getCosStream(charProcs1, k), getCosStream(charProcs2, k))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean arePageAnnotationsUnchanged(PDPage prefixPage, PDPage fullPage) throws IOException {
+        List<PDAnnotation> aList1 = prefixPage.getAnnotations();
+        List<PDAnnotation> aList2 = fullPage.getAnnotations();
+        if (aList1.size() != aList2.size()) {
+            return false;
+        }
+        for (int i = 0; i < aList1.size(); i++) {
+            PDAnnotation a1 = aList1.get(i);
+            PDAnnotation a2 = aList2.get(i);
+            if (!Objects.equals(a1.getSubtype(), a2.getSubtype())
+                    || !rectanglesEqual(a1.getRectangle(), a2.getRectangle())
+                    || !Objects.equals(a1.getContents(), a2.getContents())
+                    || a1.getAnnotationFlags() != a2.getAnnotationFlags()
+                    || !Objects.equals(a1.getAppearanceState(), a2.getAppearanceState())
+                    || !areAppearancesEqual(a1.getAppearance(), a2.getAppearance())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean areAppearancesEqual(PDAppearanceDictionary ap1, PDAppearanceDictionary ap2) throws IOException {
+        if (ap1 == null && ap2 == null) {
+            return true;
+        }
+        if (ap1 == null || ap2 == null) {
+            return false;
+        }
+        return areAppearanceEntriesEqual(ap1.getNormalAppearance(), ap2.getNormalAppearance())
+                && areAppearanceEntriesEqual(ap1.getRolloverAppearance(), ap2.getRolloverAppearance())
+                && areAppearanceEntriesEqual(ap1.getDownAppearance(), ap2.getDownAppearance());
+    }
+
+    private boolean areAppearanceEntriesEqual(PDAppearanceEntry e1, PDAppearanceEntry e2) throws IOException {
+        if (e1 == null && e2 == null) {
+            return true;
+        }
+        if (e1 == null || e2 == null) {
+            return false;
+        }
+        if (e1.isStream() != e2.isStream() || e1.isSubDictionary() != e2.isSubDictionary()) {
+            return false;
+        }
+        if (e1.isStream()) {
+            PDAppearanceStream s1 = e1.getAppearanceStream();
+            PDAppearanceStream s2 = e2.getAppearanceStream();
+            if ((s1 == null) != (s2 == null)) {
+                return false;
+            }
+            if (s1 != null) {
+                return areStreamsEqual(s1.getCOSObject(), s2.getCOSObject())
+                        && arePageResourcesUnchanged(s1.getResources(), s2.getResources(), new HashSet<>());
+            }
+            return true;
+        }
+        if (e1.isSubDictionary()) {
+            Map<COSName, PDAppearanceStream> m1 = e1.getSubDictionary();
+            Map<COSName, PDAppearanceStream> m2 = e2.getSubDictionary();
+            if (!m1.keySet().equals(m2.keySet())) {
+                return false;
+            }
+            for (COSName key : m1.keySet()) {
+                PDAppearanceStream s1 = m1.get(key);
+                PDAppearanceStream s2 = m2.get(key);
+                if ((s1 == null) != (s2 == null)) {
+                    return false;
+                }
+                if (s1 != null && (!areStreamsEqual(s1.getCOSObject(), s2.getCOSObject())
+                        || !arePageResourcesUnchanged(s1.getResources(), s2.getResources(), new HashSet<>()))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean isAcroFormUnchanged(PDDocument prefixDoc, PDDocument fullDoc) throws IOException {
+        PDAcroForm f1 = prefixDoc.getDocumentCatalog().getAcroForm();
+        PDAcroForm f2 = fullDoc.getDocumentCatalog().getAcroForm();
+        if (f1 == null && f2 == null) {
+            return true;
+        }
+        if (f1 == null || f2 == null) {
+            return false;
+        }
+        if (f1.getNeedAppearances() != f2.getNeedAppearances()) {
+            return false;
+        }
+        List<PDField> fields1 = new ArrayList<>();
+        for (PDField field : f1.getFieldTree()) {
+            fields1.add(field);
+        }
+        List<PDField> fields2 = new ArrayList<>();
+        for (PDField field : f2.getFieldTree()) {
+            fields2.add(field);
+        }
+        if (fields1.size() != fields2.size()) {
+            return false;
+        }
+        for (int i = 0; i < fields1.size(); i++) {
+            PDField pf1 = fields1.get(i);
+            PDField pf2 = fields2.get(i);
+            if (!Objects.equals(pf1.getFullyQualifiedName(), pf2.getFullyQualifiedName())
+                    || !Objects.equals(pf1.getFieldType(), pf2.getFieldType())
+                    || pf1.getFieldFlags() != pf2.getFieldFlags()) {
+                return false;
+            }
+            if ((pf1 instanceof PDSignatureField) != (pf2 instanceof PDSignatureField)) {
+                return false;
+            }
+            if (pf1 instanceof PDSignatureField sf1 && pf2 instanceof PDSignatureField sf2) {
+                PDSignature sig1 = sf1.getSignature();
+                PDSignature sig2 = sf2.getSignature();
+                if ((sig1 == null) != (sig2 == null)) {
+                    return false;
+                }
+                if (sig1 != null) {
+                    if (!Arrays.equals(sig1.getByteRange(), sig2.getByteRange())
+                            || !Objects.equals(sig1.getSubFilter(), sig2.getSubFilter())) {
+                        return false;
+                    }
+                    COSBase c1 = sig1.getCOSObject().getDictionaryObject(COSName.CONTENTS);
+                    COSBase c2 = sig2.getCOSObject().getDictionaryObject(COSName.CONTENTS);
+                    if (!cosValuesStructurallyEqual(c1, c2, new HashSet<>(), 0)) {
+                        return false;
+                    }
+                }
+            } else {
+                if (!Objects.equals(pf1.getValueAsString(), pf2.getValueAsString())
+                        || !cosValuesStructurallyEqual(
+                                pf1.getCOSObject().getDictionaryObject(COSName.V),
+                                pf2.getCOSObject().getDictionaryObject(COSName.V),
+                                new HashSet<>(),
+                                0)) {
+                    return false;
+                }
+            }
+            List<PDAnnotationWidget> w1 = pf1.getWidgets();
+            List<PDAnnotationWidget> w2 = pf2.getWidgets();
+            if (w1.size() != w2.size()) {
+                return false;
+            }
+            for (int w = 0; w < w1.size(); w++) {
+                PDAnnotationWidget aw1 = w1.get(w);
+                PDAnnotationWidget aw2 = w2.get(w);
+                if (!rectanglesEqual(aw1.getRectangle(), aw2.getRectangle())
+                        || aw1.getAnnotationFlags() != aw2.getAnnotationFlags()
+                        || !Objects.equals(aw1.getContents(), aw2.getContents())
+                        || !areAppearancesEqual(aw1.getAppearance(), aw2.getAppearance())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean areStreamsEqual(COSStream s1, COSStream s2) throws IOException {
+        if (s1 == null && s2 == null) {
+            return true;
+        }
+        if (s1 == null || s2 == null) {
+            return false;
+        }
+        if (s1.getLength() != s2.getLength()) {
+            return false;
+        }
+        try (InputStream is1 = s1.createRawInputStream(); InputStream is2 = s2.createRawInputStream()) {
+            return Arrays.equals(is1.readAllBytes(), is2.readAllBytes());
+        }
+    }
+
+    private COSStream getCosStream(COSDictionary dict, COSName key) {
+        if (dict == null) {
+            return null;
+        }
+        COSBase base = dict.getDictionaryObject(key);
+        return base instanceof COSStream stream ? stream : null;
+    }
+
+    private boolean rectanglesEqual(PDRectangle r1, PDRectangle r2) {
+        if (r1 == null && r2 == null) {
+            return true;
+        }
+        if (r1 == null || r2 == null) {
+            return false;
+        }
+        return Float.compare(r1.getLowerLeftX(), r2.getLowerLeftX()) == 0
+                && Float.compare(r1.getLowerLeftY(), r2.getLowerLeftY()) == 0
+                && Float.compare(r1.getUpperRightX(), r2.getUpperRightX()) == 0
+                && Float.compare(r1.getUpperRightY(), r2.getUpperRightY()) == 0;
+    }
+
+    private Set<COSName> toCosNameSet(Iterable<COSName> names) {
+        Set<COSName> set = new HashSet<>();
+        if (names != null) {
+            for (COSName name : names) {
+                set.add(name);
+            }
+        }
+        return set;
+    }
+
+    private boolean cosValuesStructurallyEqual(COSBase v1, COSBase v2, Set<COSBase> visited, int depth)
+            throws IOException {
+        if (v1 instanceof COSObject o1) {
+            v1 = o1.getObject();
+        }
+        if (v2 instanceof COSObject o2) {
+            v2 = o2.getObject();
+        }
+        if (v1 == null && v2 == null) {
+            return true;
+        }
+        if (v1 == null || v2 == null) {
+            return false;
+        }
+        if (!v1.getClass().equals(v2.getClass())) {
+            return false;
+        }
+        if (v1 instanceof COSName || v1 instanceof COSString || v1 instanceof COSNumber
+                || v1 instanceof COSBoolean || v1 instanceof COSNull) {
+            return v1.equals(v2);
+        }
+        if (depth > 16) {
+            return true;
+        }
+        if (v1 instanceof COSStream s1 && v2 instanceof COSStream s2) {
+            if (!visited.add(s1)) {
+                return true;
+            }
+            return areStreamsEqual(s1, s2) && s1.keySet().equals(s2.keySet());
+        }
+        if (v1 instanceof COSArray a1 && v2 instanceof COSArray a2) {
+            if (!visited.add(a1)) {
+                return true;
+            }
+            if (a1.size() != a2.size()) {
+                return false;
+            }
+            for (int i = 0; i < a1.size(); i++) {
+                if (!cosValuesStructurallyEqual(a1.getObject(i), a2.getObject(i), visited, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (v1 instanceof COSDictionary d1 && v2 instanceof COSDictionary d2) {
+            if (!visited.add(d1)) {
+                return true;
+            }
+            if (!d1.keySet().equals(d2.keySet())) {
+                return false;
+            }
+            for (COSName key : d1.keySet()) {
+                if (COSName.PARENT.equals(key)) {
+                    continue;
+                }
+                if (!cosValuesStructurallyEqual(
+                        d1.getDictionaryObject(key),
+                        d2.getDictionaryObject(key),
+                        visited,
+                        depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return Objects.equals(v1, v2);
     }
 
     private boolean hasUnauthorizedPageMutation(byte[] earlierBytes, byte[] laterBytes, boolean allowOnlyDss) {
@@ -560,14 +1481,21 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
             if (!cleanedPageText.isBlank()) {
                 String strippedOutsideValidSigs = removeValidSigOverlayText(page, cleanedPageText, validSigRectsOnPage);
                 if (hasPageLevelForgeryStamp(strippedOutsideValidSigs)) {
-                    warnings.add(new VisualForgeryWarningInfo(
-                            anyValidSignature ? "A2_UNLINKED_VISUAL_STAMP" : "A3_UNSIGNED_VISUAL_FORGERY",
-                            anyValidSignature ? "HIGH" : "CRITICAL",
-                            pageNumber,
-                            "PageContent_P" + pageNumber,
-                            anyValidSignature
-                                    ? "Se detectó un sello visual de firma impreso en el contenido de la página sin diccionario /Sig vinculado (vector A2)."
-                                    : "Se detectó un sello visual de firma apócrifo en la página sin ninguna firma criptográfica válida (vector A3)."));
+                    if (!anyValidSignature) {
+                        warnings.add(new VisualForgeryWarningInfo(
+                                "A3_UNSIGNED_VISUAL_FORGERY",
+                                "CRITICAL",
+                                pageNumber,
+                                "PageContent_P" + pageNumber,
+                                "Se detectó un sello visual de firma apócrifo en la página sin ninguna firma criptográfica válida (vector A3)."));
+                    } else if (hasUnmatchedPageLevelStamp(strippedOutsideValidSigs, sigDictToInfo.values())) {
+                        warnings.add(new VisualForgeryWarningInfo(
+                                "A2_UNLINKED_VISUAL_STAMP",
+                                "HIGH",
+                                pageNumber,
+                                "PageContent_P" + pageNumber,
+                                "Se detectó un sello visual de firma impreso en el contenido de la página sin diccionario /Sig vinculado (vector A2)."));
+                    }
                 }
             }
         }
@@ -675,6 +1603,155 @@ public class PdfSignatureForensicAnalyzer implements PdfForensicAnalyzerPort {
         }
         String upper = normalizeAsciiUpper(text);
         return upper.contains("VALIDADO") && DNI_LABELED_PATTERN.matcher(upper).find();
+    }
+
+    private boolean hasUnmatchedPageLevelStamp(String text, Collection<EmbeddedPdfSignatureInfo> allSigs) {
+        List<EmbeddedPdfSignatureInfo> validSigs = allSigs.stream()
+                .filter(EmbeddedPdfSignatureInfo::signatureCryptographicallyValid)
+                .toList();
+        if (validSigs.isEmpty()) {
+            return true;
+        }
+
+        List<String> nonEmptyLines = Arrays.stream(text.split("\\R+"))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
+
+        for (int i = 0; i < nonEmptyLines.size(); i++) {
+            String line = nonEmptyLines.get(i);
+            String upperLine = normalizeAsciiUpper(line);
+
+            int windowEnd = Math.min(nonEmptyLines.size(), i + 3);
+            List<String> windowLines = nonEmptyLines.subList(i, windowEnd);
+            String windowText = String.join("\n", windowLines);
+            String upperWindow = normalizeAsciiUpper(windowText);
+
+            boolean matchesStrongPhrase = STRONG_STAMP_PHRASE_PATTERN.matcher(line).find();
+            boolean matchesValidadoDni = upperLine.contains("VALIDADO")
+                    && (DNI_LABELED_PATTERN.matcher(upperWindow).find()
+                            || (i > 0 && DNI_LABELED_PATTERN.matcher(normalizeAsciiUpper(nonEmptyLines.get(i - 1)))
+                                    .find()));
+            if (!matchesStrongPhrase && !matchesValidadoDni) {
+                continue;
+            }
+
+            // 1. Verify any labeled DNI in the local window against valid X.509 signers
+            String dniSearchWindow = matchesValidadoDni && i > 0
+                    ? normalizeAsciiUpper(nonEmptyLines.get(i - 1)) + "\n" + upperWindow
+                    : upperWindow;
+            Matcher dniMatcher = DNI_LABELED_PATTERN.matcher(dniSearchWindow);
+            while (dniMatcher.find()) {
+                String printedDni = dniMatcher.group(1);
+                boolean dniMatches = validSigs.stream()
+                        .anyMatch(sig -> printedDni.equals(sig.signerDni()));
+                if (!dniMatches) {
+                    return true;
+                }
+            }
+
+            // 2. Extract printed signer name candidate from same line or next line (header)
+            String candidate = extractPageStampCandidate(nonEmptyLines, i, matchesValidadoDni);
+            if (candidate != null) {
+                Set<String> candidateTokens = extractPageStampNameTokens(candidate);
+                if (!candidateTokens.isEmpty() && !matchesAnyValidSignerByTokens(candidateTokens, validSigs)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String extractPageStampCandidate(List<String> nonEmptyLines, int index, boolean matchesValidadoDni) {
+        String line = nonEmptyLines.get(index);
+
+        // Same-line after explicit signer keyword ("firmado digitalmente por", "firmado por", "titular")
+        Matcher kwMatcher = PAGE_STAMP_SAME_LINE_KEYWORD_PATTERN.matcher(line);
+        if (kwMatcher.find()) {
+            String candidate = kwMatcher.group(1).trim();
+            if (!candidate.isEmpty()) {
+                return candidate;
+            }
+        }
+
+        // Same-line after stamp phrase followed directly by ":", "-", or "|"
+        Matcher sepMatcher = PAGE_STAMP_SAME_LINE_SEP_PATTERN.matcher(line);
+        if (sepMatcher.find()) {
+            String candidate = sepMatcher.group(1).trim();
+            if (!candidate.isEmpty()) {
+                return candidate;
+            }
+        }
+
+        // Header-only line (e.g. "Firmado digitalmente" or "Firmado digitalmente por:") -> inspect next non-empty line
+        if (PAGE_STAMP_HEADER_ONLY_PATTERN.matcher(line).matches() && index + 1 < nonEmptyLines.size()) {
+            String nextLine = nonEmptyLines.get(index + 1);
+            if (nextLine.matches("(?i)^por\\s*[:\\-]?$") && index + 2 < nonEmptyLines.size()) {
+                nextLine = nonEmptyLines.get(index + 2);
+            }
+            Matcher nextKw = PAGE_STAMP_SAME_LINE_KEYWORD_PATTERN.matcher(nextLine);
+            if (nextKw.find()) {
+                return nextKw.group(1).trim();
+            }
+            String fromPipeOrKw = extractPrintedNameCandidate(nextLine);
+            return fromPipeOrKw != null ? fromPipeOrKw : nextLine;
+        }
+
+        // Pipe-delimited VALIDADO + DNI line (e.g. "Validado | IMPOSTOR FALSO | DNI: 23837036")
+        if (matchesValidadoDni && line.contains("|")) {
+            for (String segment : line.split("\\|")) {
+                String trimmed = segment.trim();
+                if (!trimmed.isEmpty()
+                        && !DNI_LABELED_PATTERN.matcher(normalizeAsciiUpper(trimmed)).find()
+                        && !extractPageStampNameTokens(trimmed).isEmpty()) {
+                    return trimmed;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private boolean matchesAnyValidSignerByTokens(
+            Set<String> candidateTokens,
+            List<EmbeddedPdfSignatureInfo> validSigs) {
+        int requiredMatches = candidateTokens.size() >= 2 ? 2 : 1;
+        for (EmbeddedPdfSignatureInfo sig : validSigs) {
+            if (sig.signerCommonName() == null || sig.signerCommonName().isBlank()) {
+                continue;
+            }
+            Set<String> certTokens = extractPageStampNameTokens(sig.signerCommonName());
+            if (certTokens.isEmpty()) {
+                continue;
+            }
+            int overlap = 0;
+            for (String token : candidateTokens) {
+                if (certTokens.contains(token)) {
+                    overlap++;
+                }
+            }
+            if (overlap >= requiredMatches) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Set<String> extractPageStampNameTokens(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return Set.of();
+        }
+        String withoutUrls = URL_OR_DOMAIN_PATTERN.matcher(rawName).replaceAll(" ");
+        String normalized = normalizeAsciiUpper(withoutUrls).replaceAll("[^A-Z0-9 ]", " ");
+        Set<String> tokens = new HashSet<>();
+        for (String part : normalized.split("\\s+")) {
+            if (part.length() >= 2
+                    && !PAGE_STAMP_NON_NAME_TOKENS.contains(part)
+                    && !part.matches("\\d+")) {
+                tokens.add(part);
+            }
+        }
+        return tokens;
     }
 
     private String removeValidSigOverlayText(PDPage page, String pageText, List<PDRectangle> validSigRects) {
